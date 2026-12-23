@@ -118,7 +118,7 @@ sub run_ir {
 
 my $simple = compile_text('source config.cfg tail' . "\n");
 is($simple->{format}, 'GRUB-IR', 'generates the specified format');
-is($simple->{version}, 3, 'uses the version that defines loop control');
+is($simple->{version}, 4, 'uses the version that includes parse-unit boundaries');
 is($simple->{code}, [[1, 0], [0]], 'emits command and main halt');
 is(
     $simple->{constants}[0]{operands},
@@ -353,7 +353,7 @@ $bad->{body}{items}[0]{statement}{arguments}[0] = 'different';
 like(dies { GRUB::Config::Compiler->compile($bad) }, qr/arguments\[0\].*inconsistent word/,
     'rejects inconsistent ordered operand views with AST path');
 like(dies { GRUB::Config::Compiler->compile({
-    type => 'script', body => { type => 'list',
+    type => 'script', body => { type => 'list', units => [{ start => 0, end => 1 }],
         items => [{ statement => { type => 'unknown' }, separators => [] }] },
 }) }, qr/unsupported statement type/, 'rejects unknown statement types');
 like(dies { GRUB::Config::Parser->parse("menuentry Debian >log { body; }\n") },

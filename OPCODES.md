@@ -1,6 +1,6 @@
-# Compiler/interpreter contract: GRUB-IR version 3
+# Compiler/interpreter contract: GRUB-IR version 4
 
-**Status: GRUB-IR version 3 contract with a restricted compiler/runtime profile.**
+**Status: GRUB-IR version 4 contract with a restricted compiler/runtime profile.**
 
 ## Completeness assessment
 
@@ -21,10 +21,8 @@ accepts them.
 
 The runtime rejects programs containing opcode 15 or redirection operands
 during validation, even in unreachable code, before dispatching commands.
-The numerical opcode remains reserved, so existing version 3 programs using
-it or redirection operands are no longer accepted by this runtime. Programs
-without them keep the same encoding. Debian-specific patches have not been
-verified.
+The numerical opcode remains reserved. Version 3 programs are no longer
+accepted. Debian-specific patches have not been verified.
 
 This restriction alone does not establish GRUB 2.12 conformance. The existing
 compiler also accepts constructs such as `&&`, `||`, and `case` that the
@@ -56,11 +54,12 @@ arrays, and hashes, with no callbacks, blessed objects, or executable Perl.
 ```perl
 {
     format     => 'GRUB-IR',
-    version    => 3,
+    version    => 4,
     entry      => 0,
     slots      => 3,
     constants  => [...],
     translatable_strings => ['message', ...],
+    parse_units => [{ start => 0, end => 2 }, ...],
     code       => [
         [opcode_id, operand, ...],
         ...
@@ -76,6 +75,17 @@ Branch targets must designate existing instructions in the same program.
 `source_map` is parallel to `code`; each element contains an AST path and may
 contain a source location if supplied by the caller.
 
+`parse_units` is a mandatory ordered array of half-open instruction ranges.
+Ranges partition the main code before `HALT` and each menu/submenu body before
+its `RETURN`; function bodies do not have independent units. Blank and
+comment-only lines are represented by zero-length ranges. Empty input or an
+empty menu body also has a synthetic unit containing the emitted `SET_STATUS`.
+GRUB's config-file loader skips some comment lines before parsing; this parser
+retains them as empty units.
+Ranges are metadata: normal execution still follows the instructions and does
+not yet use them to propagate `return` between parse units. The runtime
+validates their coverage and rejects version 3 programs.
+
 `translatable_strings` is a deduplicated array of literal message keys extracted
 from executable words, including deferred function and menu bodies, loop words,
 and case words. Order is deterministic for the compiled program, but is not
@@ -89,7 +99,7 @@ does not load `source` files; compile them separately to obtain their keys.
 
 The array is advisory metadata, not a translation catalog or a runtime
 dependency; the runtime expands words from their preserved raw spelling.
-Older version 3 programs may omit it. If present, it must be an array of
+The array may be omitted. If present, it must be an array of
 distinct defined non-reference strings. IR consumers should not infer that a
 message has a translation merely because its key appears here.
 
@@ -124,9 +134,9 @@ Opaque arithmetic parts remain expressions for that evaluator; lack of an
 arithmetic evaluator is an explicit runtime error. Device-qualified paths such
 as `(hd0,gpt1)/vmlinuz` remain raw word text.
 
-Version 2 added the `command_substitution` word-part type. Version 3 adds
+Version 2 added the `command_substitution` word-part type. Version 3 added
 runtime loop tracking and loop-control instructions, retaining earlier opcode
-IDs. An interpreter that does not support version 3 must reject it.
+IDs. Version 4 requires parse-unit metadata and unit-entry function registration.
 The raw spelling is authoritative for quoting and expansions; some word
 positions, including loop words and case patterns, are
 currently represented only as raw text.
@@ -153,9 +163,12 @@ word records, and a body address. Headers are evaluated at registration time,
 not compile time; bodies are deferred.
 
 Neither function nor menu declarations are installed in static global tables.
-Registration instructions execute when reached, so definitions inside
-conditionals take effect only if that branch runs. Runtime bindings refer to
-both the owning program and body address.
+For each top-level or menu-body unit, the compiler emits its direct function
+registrations before any executable statements in that unit, preserving their
+definition order and the incoming status. Later units register only when reached.
+Menu declarations and function definitions nested in existing non-GRUB
+extensions remain registered when reached. Runtime bindings refer to both the
+owning program and body address.
 
 ### Patterns
 
@@ -168,7 +181,7 @@ interpreter, not Perl's regex engine.
 ## Opcode table
 
 `C` denotes a constant index, `A` an instruction address, and `S` a temporary
-slot index. Opcode IDs are fixed for format version 3.
+slot index. Opcode IDs are fixed for format version 4.
 
 | ID | Instruction | Effect |
 | --- | --- | --- |
@@ -254,9 +267,9 @@ validates its status and unwinds the function frame and its loop contexts,
 preserving negation and caller continuations; see `RUNTIME.md` for boundaries.
 
 `return` directly in a source or menu frame with a positional scope is
-unsupported: whole-program compilation does not preserve the incremental parse
-units needed to reproduce upstream return-flag propagation. Called functions
-may return normally. See `RUNTIME.md` for the source/menu boundary.
+unsupported: unit metadata is retained but the runtime does not implement
+upstream return-flag propagation. Called functions may return normally.
+See `RUNTIME.md` for the source/menu boundary.
 
 The interpreter owns PC, status, variables, runtime function bindings, menu
 registrations, transient channels, and an in-memory persistent-state overlay.

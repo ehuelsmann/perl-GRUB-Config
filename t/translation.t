@@ -177,7 +177,7 @@ is(\@seen, [], 'translated pattern metacharacters do not match arbitrary text');
 my $old = compile_text("record old\n");
 delete $old->{translatable_strings};
 $rt->run($old);
-pass('old version 3 programs without message metadata remain valid');
+pass('message metadata remains optional');
 for my $invalid ({}, [undef], ['x', 'x'], [[]]) {
     my $bad = compile_text("record x\n");
     $bad->{translatable_strings} = $invalid;

@@ -436,9 +436,14 @@ sub _expect {
 sub _parse_list {
     my ($self, $stops) = @_;
     my @items;
+    my @units;
+    my $unit_start = 0;
 
     while (1) {
-        $self->_take while $self->_is('NL') || $self->_is('SEMI');
+        while ($self->_is('NL') || $self->_is('SEMI')) {
+            my $separator = $self->_take->{text};
+            push @units, { start => $unit_start, end => scalar @items } if $separator eq "\n";
+        }
         last if $self->_is('EOF') || $self->_is('RBRACE');
         last if $self->_at_stop($stops);
 
@@ -451,6 +456,11 @@ sub _parse_list {
             statement  => $statement,
             separators => \@separators,
         };
+        for my $separator (@separators) {
+            next if $separator ne "\n";
+            push @units, { start => $unit_start, end => scalar @items };
+            $unit_start = scalar @items;
+        }
 
         last if $self->_is('EOF') || $self->_is('RBRACE');
         last if $self->_at_stop($stops);
@@ -460,9 +470,11 @@ sub _parse_list {
         }
     }
 
+    push @units, { start => $unit_start, end => scalar @items } if $unit_start < @items;
     return {
         type  => 'list',
         items => \@items,
+        units => \@units,
     };
 }
 
@@ -851,7 +863,12 @@ All nodes are unblessed hash references. The root has this shape:
 
 C<list> nodes contain C<items>; each item is a hash with C<statement> (a
 statement node) and C<separators> (the list separators following it, C<;> or
-newline). C<&&> and C<||> are represented by C<and_or> nodes, and pipelines
+newline). Lists also contain C<units>, an array of C<{ start, end }> half-open
+item-index ranges. The compiler uses these boundaries for the script and menu
+bodies; nested lists retain their grouping without implying independent parsing.
+Blank and comment-only lines yield empty ranges; a GRUB loader may skip comments
+before invoking its parser.
+C<&&> and C<||> are represented by C<and_or> nodes, and pipelines
 by C<pipeline> nodes. Command nodes have a separate C<name> and an ordered
 C<arguments> array containing raw word strings and redirection nodes. They
 also provide C<argument_nodes>, positionally corresponding to C<arguments>

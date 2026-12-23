@@ -3,7 +3,7 @@
 ## Purpose and boundary
 
 Implement `GRUB::Config::Runtime` in Perl 5.38 or newer, consuming GRUB-IR
-version 3 as defined in `OPCODES.md`. The runtime executes instructions,
+version 4 as defined in `OPCODES.md`. The runtime executes instructions,
 maintains environment and menu state, expands words, and delegates commands and
 menu interaction to explicitly supplied callbacks.
 
@@ -49,13 +49,19 @@ GRUB 2.12-compatible boot predictor. It has not been validated against Debian
   `>` tokens but has no pipeline or redirection grammar productions. Quoted
   and escaped characters remain ordinary word content. Debian-specific
   patches have not been verified. See `OPCODES.md` for the compatibility impact
-  on older GRUB-IR version 3 programs and other known grammar differences.
+  and other known grammar differences.
 * Virtual channels and captured output are not implemented. There is currently
   no arithmetic or substitution evaluator integration.
 * IR validation rejects non-plain/cyclic data and checks opcode operands,
   supported constant shapes, word consistency, and instruction ranges. It
   does not yet provide every validation or error detail described below and
   must not be treated as a security boundary for untrusted programs.
+
+The compiler emits function registrations at the start of each represented
+parse unit, preserving the incoming status. The runtime validates unit
+metadata but otherwise executes the resulting instructions normally. Parsing
+and compilation still happen for the whole input before execution, so parse
+errors do not occur incrementally.
 
 The remaining sections describe the intended design, including features not yet
 implemented. Use `$runtime->snapshot` to inspect copied environment state after
@@ -188,7 +194,7 @@ preservation, deferred registration, and frame-local slots. `HALT` finishes a co
 and transient resources. Function/menu bindings retain owning programs as long
 as their bodies remain callable.
 
-`LOOP_ENTER`, `LOOP_LEAVE`, and `LOOP_CONTROL` follow the version 3 contract.
+`LOOP_ENTER`, `LOOP_LEAVE`, and `LOOP_CONTROL` follow the version 4 contract.
 Transfers clear exited temporary state and unwind sourced-script frames when
 necessary. They never cross a function loop scope. Dynamic or
 quoted commands resolving to `break` or `continue` use the same mechanism.
@@ -303,8 +309,8 @@ unsupported-operation error rather than assuming a target-specific C conversion.
 
 **Source and menu boundary:** Upstream GRUB reads sourced files and menu source
 in incremental parse units; its return flag can affect subsequent units while
-they continue to be read. This runtime compiles each input as a whole program
-and cannot reproduce that behavior. A valid `return` executed directly in a
+they continue to be read. The compiler retains unit boundaries, but the runtime
+does not yet implement return-flag propagation between units. A valid `return` executed directly in a
 source or menu frame with a positional scope therefore raises an
 unsupported-operation error rather than incorrectly unwinding the caller.
 Function calls made from those frames can still return normally. Source and
@@ -436,7 +442,7 @@ is shared. Only the child's execution frame is removed; shared registrations
 retain their owning program. Resume the parent with the child's status.
 
 A loop transfer from a source child may unwind back into the parent using the
-version 3 loop context; it must not resume the suspended source command after
+version 4 loop context; it must not resume the suspended source command after
 that transfer. Exceptions unwind frames without rolling back already-applied
 shared state. Missing source capability is an explicit
 unsupported-operation error, not generic-dispatch fallback. A source handler

@@ -20,20 +20,22 @@ sub compile {
     my ($class, $ast) = @_;
     my $self = bless {
         program => {
-            format => 'GRUB-IR', version => 3, entry => 0, slots => 0,
-            constants => [], code => [], source_map => [],
+            format => 'GRUB-IR', version => 4, entry => 0, slots => 0,
+            constants => [], code => [], source_map => [], parse_units => [],
         },
         deferred => [],
         ranges => [],
     }, $class;
     $self->_node($ast, 'script', '$');
-    $self->_list($ast->{body}, '$.body');
+    $self->_unit_list($ast->{body}, '$.body');
     $self->{main_end} = $self->_emit('HALT', '$');
 
     for (my $i = 0; $i < $self->{deferred}->@*; ++$i) {
-        my ($record, $key, $body, $path) = $self->{deferred}[$i]->@*;
+        my ($record, $key, $body, $path, $unit_body) = $self->{deferred}[$i]->@*;
         $record->{$key} = $self->_address;
-        if ($body->{type} eq 'list') {
+        if ($unit_body) {
+            $self->_unit_list($body, $path);
+        } elsif ($body->{type} eq 'list') {
             $self->_list($body, $path);
         } else {
             $self->_statement($body, $path);
@@ -109,6 +111,65 @@ sub _constant {
 }
 
 sub _slot { $_[0]{program}{slots}++ }
+
+sub _unit_list {
+    my ($self, $list, $path) = @_;
+    $self->_node($list, 'list', $path);
+    my $items = $self->_array($list->{items}, "$path.items");
+    my $units = $self->_array($list->{units}, "$path.units");
+    my $next = 0;
+    for my $unit ($units->@*) {
+        $self->_error("$path.units", 'invalid unit boundaries')
+            if ref($unit) ne 'HASH' || !defined($unit->{start}) || !defined($unit->{end})
+                || ref($unit->{start}) || ref($unit->{end})
+                || $unit->{start} !~ /\A(?:0|[1-9][0-9]*)\z/
+                || $unit->{end} !~ /\A(?:0|[1-9][0-9]*)\z/
+                || $unit->{start} != $next || $unit->{end} < $next || $unit->{end} > @$items;
+        $next = $unit->{end};
+    }
+    $self->_error("$path.units", 'unit boundaries do not cover list') if $next != @$items;
+    if (!@$items) {
+        my $start = $self->_address;
+        push $self->{program}{parse_units}->@*, map { { start => $start, end => $start } } @$units;
+        $self->_emit('SET_STATUS', $path, 0);
+        push $self->{program}{parse_units}->@*, { start => $start, end => $self->_address };
+        return;
+    }
+    for my $unit ($units->@*) {
+        my $start = $self->_address;
+        if ($unit->{start} == $unit->{end}) {
+            push $self->{program}{parse_units}->@*, { start => $start, end => $start };
+            next;
+        }
+        my @indices = $unit->{start} .. $unit->{end} - 1;
+        my @functions = grep {
+            ref($items->[$_]) eq 'HASH' && ref($items->[$_]{statement}) eq 'HASH'
+                && ($items->[$_]{statement}{type} // '') eq 'function'
+        } @indices;
+        if (@functions) {
+            my $slot = $self->_slot;
+            $self->_emit('SAVE_STATUS', $path, $slot);
+            $self->_statement($items->[$_]{statement}, "$path.items[$_].statement") for @functions;
+            $self->_emit('RESTORE_STATUS', $path, $slot);
+            $self->_emit('CLEAR_SLOT', $path, $slot);
+        }
+        for my $i (@indices) {
+            my $item = $items->[$i];
+            my $where = "$path.items[$i]";
+            $self->_error($where, 'expected list item') if ref($item) ne 'HASH';
+            my $separators = $self->_array($item->{separators}, "$where.separators");
+            $self->_error($where, 'unsupported list separator')
+                if grep { !defined($_) || ref($_) || ($_ ne ';' && $_ ne "\n") } @$separators;
+            my $ends_line = grep { $_ eq "\n" } @$separators;
+            $self->_error($where, 'unit boundary disagrees with separators')
+                if ($i < $unit->{end} - 1 && $ends_line)
+                    || ($i == $unit->{end} - 1 && $unit->{end} < @$items && !$ends_line);
+            next if ref($item->{statement}) eq 'HASH' && ($item->{statement}{type} // '') eq 'function';
+            $self->_statement($item->{statement}, "$where.statement");
+        }
+        push $self->{program}{parse_units}->@*, { start => $start, end => $self->_address };
+    }
+}
 
 sub _list {
     my ($self, $list, $path) = @_;
@@ -236,10 +297,10 @@ sub _equal {
 }
 
 sub _defer {
-    my ($self, $record, $key, $body, $path) = @_;
+    my ($self, $record, $key, $body, $path, $unit_body) = @_;
     $self->_error($path, 'expected deferred body')
         if ref($body) ne 'HASH' || !defined($body->{type}) || ref($body->{type});
-    push $self->{deferred}->@*, [$record, $key, $body, $path];
+    push $self->{deferred}->@*, [$record, $key, $body, $path, $unit_body];
 }
 
 sub _statement {
@@ -298,7 +359,7 @@ sub _statement {
             $record = { kind => $type, header => \@compiled };
         }
         my $index = $self->_constant($record);
-        $self->_defer($self->{program}{constants}[$index], 'address', $node->{body}, "$path.body");
+        $self->_defer($self->{program}{constants}[$index], 'address', $node->{body}, "$path.body", $type ne 'function');
         $self->_emit($type eq 'function' ? 'REGISTER_FUNCTION' : 'REGISTER_MENU', $path, $index);
     } else {
         $self->_error($path, "unsupported statement type '$type'");
@@ -511,17 +572,18 @@ GRUB::Config::Compiler - compile configuration ASTs into GRUB-IR instructions
 
 =head1 DESCRIPTION
 
-Requires Perl 5.38. Produces version 3 of the compiler/interpreter contract in
+Requires Perl 5.38. Produces version 4 of the compiler/interpreter contract in
 C<OPCODES.md>. Compilation never executes commands, expands words, loads source
 files, or accesses boot state. Input ASTs are not mutated and constant records
 are copied. Errors identify an AST path.
 
 The result contains C<format>, C<version>, C<entry>, C<slots>, C<constants>,
-C<code>, a parallel C<source_map>, and C<translatable_strings>, an array of
+C<code>, a parallel C<source_map>, C<parse_units>, and C<translatable_strings>, an array of
 unique message keys extracted from compiled words. Instructions are arrays with numeric
 opcodes and operands. Addresses are instruction indexes. Function and menu
 bodies are deferred until after the main C<HALT> and terminate with
-C<RETURN>. Registration occurs at runtime, not during compilation.
+C<RETURN>. Direct function definitions are registered at the start of their
+parse unit without changing the prior status.
 
 =head1 CAVEATS
 
@@ -537,7 +599,7 @@ because the parser does not attach source locations.
 Raw words are preserved; compilation cannot correct
 parser information loss or establish conformance to a particular GRUB version.
 See C<OPCODES.md> for the bytecode contract and remaining language boundaries.
-Loop-control instructions require the interpreter to implement the version 3
+Loop-control instructions require the interpreter to implement the version 4
 runtime loop stack; the compiler does not execute or resolve dynamic counts.
 
 =cut

@@ -103,9 +103,9 @@ sub _program {
     _plain_data($p, {});
     _fail('invalid_ir', 'invalid program header')
         if ref($p) ne 'HASH' || ($p->{format} // '') ne 'GRUB-IR'
-            || !defined($p->{version}) || $p->{version} ne '3'
+            || !defined($p->{version}) || $p->{version} ne '4'
             || ref($p->{code}) ne 'ARRAY' || ref($p->{constants}) ne 'ARRAY'
-            || ref($p->{source_map}) ne 'ARRAY' || !_number($p->{slots})
+            || ref($p->{source_map}) ne 'ARRAY' || ref($p->{parse_units}) ne 'ARRAY' || !_number($p->{slots})
             || !_number($p->{entry}, scalar $p->{code}->@*)
             || $p->{source_map}->@* != $p->{code}->@*;
     if (exists $p->{translatable_strings}) {
@@ -201,11 +201,12 @@ sub _validate_ranges {
     my $code = $p->{code};
     my ($halt) = grep { $code->[$_][0] == 0 } 0 .. $#$code;
     _fail('invalid_ir', 'missing main HALT') if !defined($halt) || $p->{entry} > $halt;
-    my %entries;
+    my (%entries, %menus);
     for my $ins (@$code) {
         my ($op, $index) = @$ins;
         if ($op == 7 || $op == 9) {
             $entries{$p->{constants}[$index]{address}} = 1;
+            $menus{$p->{constants}[$index]{address}} = 1 if $op == 9;
         }
     }
     my @entries = sort { $a <=> $b } keys %entries;
@@ -216,6 +217,27 @@ sub _validate_ranges {
     my @ranges = ([0, $halt], map {
         [$entries[$_], $_ == $#entries ? $#$code : $entries[$_ + 1] - 1]
     } 0 .. $#entries);
+    my $unit_index = 0;
+    for my $range (@ranges) {
+        my ($start, $terminal) = @$range;
+        next if $start != 0 && !$menus{$start};
+        my $next = $start;
+        while ($unit_index < $p->{parse_units}->@*) {
+            my $peek = $p->{parse_units}[$unit_index];
+            last if $next == $terminal
+                && (ref($peek) ne 'HASH' || !defined($peek->{start}) || ref($peek->{start}) || $peek->{start} ne "$next");
+            my $unit = $p->{parse_units}[$unit_index++];
+            _fail('invalid_ir', 'invalid parse unit boundaries')
+                if ref($unit) ne 'HASH' || keys(%$unit) != 2
+                    || !_number($unit->{start}) || !_number($unit->{end})
+                    || $unit->{start} != $next || $unit->{end} < $next
+                    || $unit->{end} > $terminal;
+            $next = $unit->{end};
+        }
+        _fail('invalid_ir', 'invalid parse unit boundaries') if $next != $terminal;
+    }
+    _fail('invalid_ir', 'invalid parse unit boundaries')
+        if $unit_index != $p->{parse_units}->@*;
     for my $range (@ranges) {
         my ($start, $end) = @$range;
         my $terminal = $start == 0 ? 0 : 8;
