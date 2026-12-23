@@ -2,6 +2,7 @@ package GRUB::Config::Compiler;
 
 use v5.38;
 use Storable qw(dclone);
+use GRUB::Config::Translation;
 
 our $VERSION = '0.01';
 
@@ -41,7 +42,25 @@ sub compile {
         push $self->{ranges}->@*, [$record->{$key}, $end];
     }
     $self->_validate;
+    my (%seen, @messages);
+    _collect_messages($self->{program}{constants}, \%seen, \@messages);
+    $self->{program}{translatable_strings} = \@messages;
     return $self->{program};
+}
+
+sub _collect_messages {
+    my ($value, $seen, $messages) = @_;
+    if (ref($value) eq 'ARRAY') {
+        _collect_messages($_, $seen, $messages) for @$value;
+    } elsif (ref($value) eq 'HASH') {
+        if (($value->{type} // '') eq 'word' && defined $value->{raw}) {
+            for my $item (GRUB::Config::Translation::messages_in_word($value->{raw})) {
+                push @$messages, $item->{message} if !$seen->{ $item->{message} }++;
+            }
+        } else {
+            _collect_messages($value->{$_}, $seen, $messages) for sort keys %$value;
+        }
+    }
 }
 
 sub _error {
@@ -139,13 +158,22 @@ sub _word {
     }
     $self->_error($path, 'word parts do not reconstruct raw spelling')
         if $reconstructed ne $word->{raw};
+    $self->_check_translation_segments($word->{raw}, $path);
     return { type => 'word', raw => $word->{raw}, parts => \@compiled };
 }
 
 sub _raw_word {
     my ($self, $raw, $path) = @_;
     $self->_string($raw, $path);
+    $self->_check_translation_segments($raw, $path);
     return { type => 'word', raw => $raw, parts => [{ type => 'text', raw => $raw }] };
+}
+
+sub _check_translation_segments {
+    my ($self, $raw, $path) = @_;
+    for my $item (GRUB::Config::Translation::messages_in_word($raw)) {
+        $self->_error($path, 'unterminated translated string') if $item->{unterminated};
+    }
 }
 
 sub _command_record {
@@ -489,7 +517,8 @@ files, or accesses boot state. Input ASTs are not mutated and constant records
 are copied. Errors identify an AST path.
 
 The result contains C<format>, C<version>, C<entry>, C<slots>, C<constants>,
-C<code>, and a parallel C<source_map>. Instructions are arrays with numeric
+C<code>, a parallel C<source_map>, and C<translatable_strings>, an array of
+unique message keys extracted from compiled words. Instructions are arrays with numeric
 opcodes and operands. Addresses are instruction indexes. Function and menu
 bodies are deferred until after the main C<HALT> and terminate with
 C<RETURN>. Registration occurs at runtime, not during compilation.

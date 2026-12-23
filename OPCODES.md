@@ -60,6 +60,7 @@ arrays, and hashes, with no callbacks, blessed objects, or executable Perl.
     entry      => 0,
     slots      => 3,
     constants  => [...],
+    translatable_strings => ['message', ...],
     code       => [
         [opcode_id, operand, ...],
         ...
@@ -74,6 +75,23 @@ Branch targets must designate existing instructions in the same program.
 `slots` is the number of frame-local temporary slots required.
 `source_map` is parallel to `code`; each element contains an AST path and may
 contain a source location if supplied by the caller.
+
+`translatable_strings` is a deduplicated array of literal message keys extracted
+from executable words, including deferred function and menu bodies, loop words,
+and case words. Order is deterministic for the compiled program, but is not
+guaranteed to match source order. Keys may be empty. The compiler extracts each
+unquoted `$"..."` segment, not similar text in single or ordinary double quotes
+or an escaped dollar sign. Within a segment `\"` becomes `"`, backslash-newline
+is removed, and pairs of backslashes remain pairs in the key; other backslashes
+are retained. Substitution bodies are opaque and are not scanned: executing
+command and arithmetic substitutions is currently unsupported. Compilation
+does not load `source` files; compile them separately to obtain their keys.
+
+The array is advisory metadata, not a translation catalog or a runtime
+dependency; the runtime expands words from their preserved raw spelling.
+Older version 3 programs may omit it. If present, it must be an array of
+distinct defined non-reference strings. IR consumers should not infer that a
+message has a translation merely because its key appears here.
 
 Constants are immutable strings or operand records. The compiler copies AST
 data so subsequent caller mutation cannot alter the program. Equal constant

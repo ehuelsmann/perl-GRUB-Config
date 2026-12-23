@@ -67,6 +67,7 @@ verified.
 my $runtime = GRUB::Config::Runtime->new(
     variables   => { default => '0', prefix => '/boot/grub' },
     persistent  => { saved_entry => 'debian' },
+    translations => { 'Advanced options' => 'Advanced settings' },
     dispatch_command => \&dispatch_command,
     source_command   => \&handle_source,
     select_menu => \&select_menu,
@@ -97,7 +98,7 @@ my $child = GRUB::Config::Runtime->new_child(
 `opcodes` is a complete GRUB-IR program, not only its `code` array. Construction
 validates the program but executes nothing. The child shares the parent's actual
 environment object, including variables, persistent state, function bindings,
-menu contexts and observations; it does not copy or merge that environment.
+translations, menu contexts and observations; it does not copy or merge that environment.
 It inherits the same callback references, integration capabilities, current
 menu context and run-wide limits. It has its own program, PC and slots.
 This constructor implements source semantics, not substitution isolation.
@@ -134,7 +135,7 @@ runtime exceptions instead of returning success-shaped results.
 The runtime owns:
 
 * A variable map of strings, with unset values distinguishable from empty
-  strings, and an in-memory persistent-environment map.
+  strings, an in-memory persistent-environment map, and a translation map.
 * Runtime function bindings, menu contexts, registered items, selected-item
   history, and boot observations.
 * Execution frames, active loop contexts, transient channels, instruction
@@ -285,10 +286,57 @@ remain interpreter errors, not GRUB statuses. No diagnostic channel for GRUB
 errors is implemented.
 
 The environment handle offers `get_var`, `has_var`, `set_var`, `unset_var`,
-`get_persistent`, `set_persistent`, and `unset_persistent`. The context offers
+`get_persistent`, `set_persistent`, `unset_persistent`, `get_translation`,
+`has_translation`, `set_translation`, and `unset_translation`. The context offers
 `write_output`, `record_observation`, and access to the current interpreter.
 Values and names are validated. Handles must refer to the current runtime
 context so any future isolated substitution cannot mutate its parent's maps.
+
+### Translatable strings
+
+The optional `translations` constructor argument is a hash reference mapping
+original message keys to translated templates; the runtime copies it. Keys and
+values may be arbitrary defined non-reference strings, including empty strings.
+If a key is absent, its original message is the template; an explicitly empty
+translation is not treated as absent. `get_translation($key)` returns the
+stored value or `undef`, `has_translation($key)` tests presence,
+`set_translation($key, $value)` adds or replaces a value, and
+`unset_translation($key)` removes it. Environment snapshots contain a copied
+`translations` hash. Mutating a caller's initial hash or a snapshot has no
+effect on the runtime.
+
+A source handler may compile its input, inspect
+`$child_program->{translatable_strings}`, then use its environment handle to
+register translations before returning an `execute_child` action. Updates are
+visible to both child and parent, including after the child returns. Catalog
+loading and selecting a locale are the host's responsibility; metadata does
+not automatically install translations.
+
+`$"message"` expands as a quoted segment in commands, loop words and menu
+headers. Adjacent segments concatenate, spaces stay in one word, and an empty
+segment still supplies a word. Translation segments in case patterns are
+matched literally, including `*` and `?`. Other case-pattern expansion
+restrictions remain in force.
+
+Following upstream GRUB 2.12's `gettext_append`, variable references in the
+original message form an allowlist. Only those names can be interpolated in
+the translated template; other recognized references are replaced by the empty
+string. Interpolated values are not scanned again. Recognized unbraced names
+are ASCII identifiers, digit sequences, `?`, and `#`; `${...}` uses the text
+up to the next `}`. A dollar sign not beginning one of these forms is literal.
+Backslash pairs yield a literal backslash, an odd backslash escapes a dollar
+sign, and a backslash before an ordinary character is retained. An unterminated
+`${` stops template processing, as in the upstream parser. The source message
+is scanned by the same rules, so an escaped reference does not authorize that
+variable. An unfinished trailing backslash produces no character.
+
+For translated strings, `#` gives the positional argument count inside a
+function or menu scope (also inherited by source children); otherwise it is
+looked up in the environment. Other names, including numeric names, use the
+environment rather than positional parameters. This differs from normal word
+expansion. The current environment API restricts variable names, so numeric and
+`#` environment entries cannot be set through that API. These rules describe
+the implemented upstream model, not verified Debian-specific behavior.
 
 Callbacks return a validated tagged response:
 

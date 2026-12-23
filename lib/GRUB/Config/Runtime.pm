@@ -3,6 +3,7 @@ package GRUB::Config::Runtime;
 use v5.38;
 use Storable qw(dclone);
 use Scalar::Util qw(blessed refaddr);
+use GRUB::Config::Translation;
 
 our $VERSION = '0.01';
 
@@ -16,6 +17,7 @@ sub new {
     die "special status variable cannot be initialized\n" if exists $variables->{'?'};
     $variables->{'?'} = '0';
     my $persistent = _initial_map($args{persistent}, 'persistent');
+    my $translations = _translation_map($args{translations});
     my %limits = (instructions => 100_000, frames => 64, input_rounds => 100);
     if (defined $args{limits}) {
         die "limits must be a hash\n" if ref($args{limits}) ne 'HASH';
@@ -27,7 +29,7 @@ sub new {
         }
     }
     my $env = bless {
-        variables => $variables, persistent => $persistent,
+        variables => $variables, persistent => $persistent, translations => $translations,
         functions => {}, menus => { root => [] }, bindings => {}, observations => [],
         next_key => 0, selected => [], status => 0,
     }, 'GRUB::Config::Runtime::Environment';
@@ -35,6 +37,18 @@ sub new {
         env => $env, dispatch => $args{dispatch_command}, source => $args{source_command},
         select => $args{select_menu}, compile_input => $args{compile_input}, limits => \%limits, running => 0,
     }, $class;
+}
+
+sub _translation_map {
+    my ($value) = @_;
+    return {} if !defined $value;
+    die "translations must be a hash\n" if ref($value) ne 'HASH';
+    my %copy;
+    for my $key (keys %$value) {
+        die "invalid translation value\n" if !defined($value->{$key}) || ref($value->{$key});
+        $copy{$key} = "$value->{$key}";
+    }
+    return \%copy;
 }
 
 sub _initial_map {
@@ -93,6 +107,15 @@ sub _program {
             || ref($p->{source_map}) ne 'ARRAY' || !_number($p->{slots})
             || !_number($p->{entry}, scalar $p->{code}->@*)
             || $p->{source_map}->@* != $p->{code}->@*;
+    if (exists $p->{translatable_strings}) {
+        _fail('invalid_ir', 'invalid translatable_strings')
+            if ref($p->{translatable_strings}) ne 'ARRAY';
+        my %seen;
+        for my $message ($p->{translatable_strings}->@*) {
+            _fail('invalid_ir', 'invalid translatable_strings')
+                if !defined($message) || ref($message) || $seen{$message}++;
+        }
+    }
     my @layouts = ('', 'c', 'a', 'a', 'a', 'n', '', 'c', '', 'c',
         'scm', 'sca', 'sc', 'sca', 's', 'c', 's', 's', 'c', '', 'c');
     my %bounds = (a => scalar $p->{code}->@*, c => scalar $p->{constants}->@*, s => $p->{slots});
@@ -475,6 +498,7 @@ sub _execute {
                     $child->{scheduled} = 1;
                     my $next = $child->_frame($child->{program}, $child->{program}{entry},
                         [ $frame->{params}->@* ], $frame->{scope}, 'source');
+                    $next->{translation_scope} = $frame->{translation_scope} // ($frame->{kind} eq 'function' || $frame->{kind} eq 'menu');
                     $next->{menu} = $frame->{menu};
                     $next->{invert_return} = $invert;
                     push $engine->{frames}->@*, $next;
@@ -586,8 +610,15 @@ sub _one {
 sub _case_match {
     my ($self, $raw, $value, $frame) = @_;
     my ($quote, @tokens) = ('');
+    my %translations = map { $_->{start} => $_ } GRUB::Config::Translation::messages_in_word($raw);
     for (my $i = 0; $i < length $raw; ++$i) {
         my $c = substr($raw, $i, 1);
+        if (my $segment = $translations{$i}) {
+            _fail('expansion', 'unterminated translated string', $frame) if $segment->{unterminated};
+            push @tokens, map { ['literal', $_] } split //, $self->_translate($segment->{message}, $frame);
+            $i += $segment->{length} - 1;
+            next;
+        }
         if ($quote eq "'") {
             if ($c eq "'") { $quote = '' } else { push @tokens, ['literal', $c] }
             next;
@@ -624,11 +655,33 @@ sub _case_match {
     return $p == @tokens;
 }
 
+sub _translate {
+    my ($self, $message, $frame) = @_;
+    my %allowed;
+    GRUB::Config::Translation::interpolate($message, sub ($name) { $allowed{$name} = 1; return '' });
+    my $template = exists $self->{env}{translations}{$message}
+        ? $self->{env}{translations}{$message} : $message;
+    return GRUB::Config::Translation::interpolate($template, sub ($name) {
+        return '' if !exists $allowed{$name};
+        return scalar($frame->{params}->@*)
+            if $name eq '#' && ($frame->{translation_scope} // ($frame->{kind} eq 'function' || $frame->{kind} eq 'menu'));
+        return $self->{env}{variables}{$name} // '';
+    });
+}
+
 sub _expand {
     my ($self, $raw, $frame) = @_;
     my ($quote, $word, $present) = ('', '', 0);
+    my %translations = map { $_->{start} => $_ } GRUB::Config::Translation::messages_in_word($raw);
     for (my $i = 0; $i < length($raw); ++$i) {
         my $c = substr($raw, $i, 1);
+        if (my $segment = $translations{$i}) {
+            _fail('expansion', 'unterminated translated string', $frame) if $segment->{unterminated};
+            $word .= $self->_translate($segment->{message}, $frame);
+            $present = 1;
+            $i += $segment->{length} - 1;
+            next;
+        }
         if ($quote eq "'") {
             if ($c eq "'") { $quote = '' } else { $word .= $c }
             $present = 1;
@@ -737,7 +790,12 @@ sub unset_var { _key($_[1]); delete $_[0]{variables}{$_[1]} }
 sub get_persistent { _key($_[1]); $_[0]{persistent}{$_[1]} }
 sub set_persistent { _key($_[1]); die "invalid persistent value\n" if !defined($_[2]) || ref($_[2]); $_[0]{persistent}{$_[1]} = "$_[2]" }
 sub unset_persistent { _key($_[1]); delete $_[0]{persistent}{$_[1]} }
-sub snapshot { dclone({ variables => $_[0]{variables}, persistent => $_[0]{persistent}, menus => $_[0]{menus} }) }
+sub _translation_key { die "invalid translation key\n" if !defined($_[0]) || ref($_[0]) }
+sub get_translation { _translation_key($_[1]); $_[0]{translations}{$_[1]} }
+sub has_translation { _translation_key($_[1]); exists $_[0]{translations}{$_[1]} }
+sub set_translation { _translation_key($_[1]); die "invalid translation value\n" if !defined($_[2]) || ref($_[2]); $_[0]{translations}{$_[1]} = "$_[2]" }
+sub unset_translation { _translation_key($_[1]); delete $_[0]{translations}{$_[1]} }
+sub snapshot { dclone({ variables => $_[0]{variables}, persistent => $_[0]{persistent}, translations => $_[0]{translations}, menus => $_[0]{menus} }) }
 
 package GRUB::Config::Runtime::Context;
 use v5.38;
@@ -770,6 +828,9 @@ GRUB::Config::Runtime - partial GRUB-IR interpreter
 
 Requires Perl 5.38. Pipelines and redirections are rejected during IR
 validation because they are not supported by the upstream GRUB 2.12 grammar.
+An optional C<translations> hash supplies translations for C<$"..."> words;
+source handlers can update it through the shared environment's
+C<set_translation> method. See C<RUNTIME.md> for interpolation and API details.
 This implementation remains incomplete: some case patterns, positional
 expansion, substitution evaluators, and menu header handling
 are not fully implemented. Unsupported operations raise errors rather than

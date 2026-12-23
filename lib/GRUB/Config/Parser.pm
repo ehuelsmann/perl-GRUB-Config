@@ -243,6 +243,18 @@ sub _lex {
                 next;
             }
 
+            if (!defined($quote) && substr($source, $i, 2) eq '$"') {
+                $advance->();
+                $advance->();
+                $quote = 'i18n';
+                next;
+            }
+            if (defined($quote) && $quote eq 'i18n') {
+                undef $quote if $char eq '"';
+                $advance->();
+                next;
+            }
+
             if (substr($source, $i, 3) eq '$((' && (!defined($quote) || $quote eq '"')) {
                 my $expansion_start = $i;
                 my $expression_start = $i + 3;
