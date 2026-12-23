@@ -1,0 +1,751 @@
+package GRUB::Config::Runtime;
+
+use v5.38;
+use Storable qw(dclone);
+use Scalar::Util qw(blessed refaddr);
+
+our $VERSION = '0.01';
+
+sub new {
+    my ($class, %args) = @_;
+    die "dispatch_command callback is required\n" if ref($args{dispatch_command}) ne 'CODE';
+    for my $name (qw(source_command select_menu compile_input)) {
+        die "$name must be a callback\n" if defined($args{$name}) && ref($args{$name}) ne 'CODE';
+    }
+    my $variables = _initial_map($args{variables}, 'variables');
+    die "special status variable cannot be initialized\n" if exists $variables->{'?'};
+    $variables->{'?'} = '0';
+    my $persistent = _initial_map($args{persistent}, 'persistent');
+    my %limits = (instructions => 100_000, frames => 64, input_rounds => 100);
+    if (defined $args{limits}) {
+        die "limits must be a hash\n" if ref($args{limits}) ne 'HASH';
+        for my $key (keys $args{limits}->%*) {
+            die "unknown limit $key\n" if !exists $limits{$key};
+            my $value = $args{limits}{$key};
+            die "invalid limit $key\n" if !defined($value) || ref($value) || $value !~ /\A[1-9][0-9]*\z/;
+            $limits{$key} = 0 + $value;
+        }
+    }
+    my $env = bless {
+        variables => $variables, persistent => $persistent,
+        functions => {}, menus => { root => [] }, bindings => {}, observations => [],
+        next_key => 0, selected => [], status => 0,
+    }, 'GRUB::Config::Runtime::Environment';
+    return bless {
+        env => $env, dispatch => $args{dispatch_command}, source => $args{source_command},
+        select => $args{select_menu}, compile_input => $args{compile_input}, limits => \%limits, running => 0,
+    }, $class;
+}
+
+sub _initial_map {
+    my ($value, $name) = @_;
+    return {} if !defined $value;
+    die "$name must be a hash\n" if ref($value) ne 'HASH';
+    my %copy;
+    for my $key (keys %$value) {
+        die "invalid $name name\n" if $key !~ /\A[A-Za-z_][A-Za-z_0-9]*\z/;
+        die "invalid $name value\n" if !defined($value->{$key}) || ref($value->{$key});
+        $copy{$key} = "$value->{$key}";
+    }
+    return \%copy;
+}
+
+sub new_child {
+    my ($class, %args) = @_;
+    my $parent = $args{parent};
+    die "parent must be a runtime\n" if !blessed($parent) || !$parent->isa(__PACKAGE__);
+    die "unexpected child constructor arguments\n" if grep { $_ ne 'opcodes' && $_ ne 'parent' } keys %args;
+    my $program = _program($args{opcodes});
+    return bless {
+        env => $parent->{env}, dispatch => $parent->{dispatch}, source => $parent->{source},
+        select => $parent->{select}, compile_input => $parent->{compile_input},
+        limits => $parent->{limits}, parent => $parent,
+        program => $program, scheduled => 0, running => 0,
+    }, $class;
+}
+
+sub _fail {
+    my ($kind, $message, $frame, $cause) = @_;
+    my $details = { kind => $kind, message => $message };
+    $details->{cause} = $cause if defined $cause;
+    if ($frame) {
+        $details->{pc} = $frame->{last_pc};
+        $details->{opcode} = $frame->{last_opcode};
+        $details->{ast_path} = $frame->{program}{source_map}[$frame->{last_pc}]{ast_path}
+            if defined($frame->{last_pc});
+    }
+    die bless $details, 'GRUB::Config::Runtime::Error';
+}
+
+sub _number {
+    my ($x, $bound) = @_;
+    return defined($x) && !ref($x) && $x =~ /\A(?:0|[1-9][0-9]*)\z/
+        && (!defined($bound) || $x < $bound);
+}
+
+sub _program {
+    my ($p) = @_;
+    _plain_data($p, {});
+    _fail('invalid_ir', 'invalid program header')
+        if ref($p) ne 'HASH' || ($p->{format} // '') ne 'GRUB-IR'
+            || !defined($p->{version}) || $p->{version} ne '3'
+            || ref($p->{code}) ne 'ARRAY' || ref($p->{constants}) ne 'ARRAY'
+            || ref($p->{source_map}) ne 'ARRAY' || !_number($p->{slots})
+            || !_number($p->{entry}, scalar $p->{code}->@*)
+            || $p->{source_map}->@* != $p->{code}->@*;
+    my @layouts = ('', 'c', 'a', 'a', 'a', 'n', '', 'c', '', 'c',
+        'scm', 'sca', 'sc', 'sca', 's', 'c', 's', 's', 'c', '', 'c');
+    my %bounds = (a => scalar $p->{code}->@*, c => scalar $p->{constants}->@*, s => $p->{slots});
+    for my $i (0 .. $p->{code}->$#*) {
+        my $ins = $p->{code}[$i];
+        _fail('invalid_ir', "invalid instruction $i")
+            if ref($ins) ne 'ARRAY' || !@$ins || !_number($ins->[0], scalar @layouts);
+        _fail('invalid_ir', "invalid source map at $i")
+            if ref($p->{source_map}[$i]) ne 'HASH' || !defined($p->{source_map}[$i]{ast_path})
+                || ref($p->{source_map}[$i]{ast_path});
+        my @types = split //, $layouts[$ins->[0]];
+        _fail('invalid_ir', "invalid instruction arity at $i") if $#$ins != @types;
+        for my $j (0 .. $#types) {
+            my ($type, $v) = ($types[$j], $ins->[$j + 1]);
+            _fail('invalid_ir', "invalid operand at $i")
+                if $type eq 'm' ? (!defined($v) || ref($v) || ($v ne 'explicit' && $v ne 'positional'))
+                : !_number($v, $bounds{$type});
+        }
+        my ($op, $index) = @$ins;
+        _fail('unsupported', "pipeline opcode at $i is unsupported by the GRUB 2.12 profile")
+            if $op == 15;
+        next if !grep { $op == $_ } (1, 7, 9, 10, 11, 12, 13, 18, 20);
+        my $record = $p->{constants}[$op == 10 || $op == 11 || $op == 12 || $op == 13 ? $ins->[2] : $index];
+        if ($op == 1 || $op == 20) {
+            my $command = $op == 20 && ref($record) eq 'HASH' ? $record->{command} : $record;
+            _fail('invalid_ir', "invalid command at $i")
+                if ref($command) ne 'HASH' || ref($command->{name}) ne 'HASH'
+                    || ref($command->{operands}) ne 'ARRAY';
+            _fail('invalid_ir', "invalid loop control at $i")
+                if $op == 20 && (($record->{kind} // '') ne 'break' && ($record->{kind} // '') ne 'continue');
+            _word_record($command->{name});
+            _fail('invalid_ir', "loop-control kind and command disagree at $i")
+                if $op == 20 && $command->{name}{raw} ne $record->{kind};
+            for my $operand ($command->{operands}->@*) {
+                _fail('invalid_ir', "invalid command operand at $i") if ref($operand) ne 'HASH';
+                if (($operand->{type} // '') eq 'word') {
+                    _word_record($operand);
+                } elsif (($operand->{type} // '') eq 'redirection') {
+                    _fail('unsupported', "redirection operand at $i is unsupported by the GRUB 2.12 profile");
+                } else {
+                    _fail('invalid_ir', "invalid operand type at $i");
+                }
+            }
+        } elsif ($op == 7 || $op == 9) {
+            _fail('invalid_ir', "invalid registration at $i")
+                if ref($record) ne 'HASH' || !_number($record->{address}, $bounds{a});
+            if ($op == 7) {
+                _fail('invalid_ir', "invalid function at $i") if !defined($record->{name}) || ref($record->{name});
+            } else {
+                _fail('invalid_ir', "invalid menu at $i")
+                    if ($record->{kind} // '') !~ /\A(?:menuentry|submenu)\z/ || ref($record->{header}) ne 'ARRAY';
+                _word_record($_) for $record->{header}->@*;
+                _fail('invalid_ir', "invalid menu header at $i")
+                    if $record->{header}->@* < 2 || $record->{header}[0]{raw} ne $record->{kind};
+            }
+        } elsif ($op == 10 || $op == 13) {
+            _fail('invalid_ir', "invalid word list at $i") if ref($record) ne 'ARRAY';
+            _word_record($_) for @$record;
+        } elsif ($op == 11) {
+            _fail('invalid_ir', "invalid variable at $i") if !defined($record) || ref($record);
+        } elsif ($op == 12) {
+            _word_record($record);
+        } elsif ($op == 18) {
+            _fail('invalid_ir', "invalid loop at $i")
+                if ref($record) ne 'HASH' || !_number($record->{break_address}, $bounds{a})
+                    || !_number($record->{continue_address}, $bounds{a})
+                    || !_number($record->{status_slot}, $bounds{s})
+                    || ref($record->{owned_slots}) ne 'ARRAY';
+            for my $slot ($record->{owned_slots}->@*) {
+                _fail('invalid_ir', "invalid loop slot at $i") if !_number($slot, $bounds{s});
+            }
+            _fail('invalid_ir', "invalid iterator slot at $i")
+                if exists($record->{iterator_slot}) && !_number($record->{iterator_slot}, $bounds{s});
+        }
+    }
+    _validate_ranges($p);
+    return dclone($p);
+}
+
+sub _validate_ranges {
+    my ($p) = @_;
+    my $code = $p->{code};
+    my ($halt) = grep { $code->[$_][0] == 0 } 0 .. $#$code;
+    _fail('invalid_ir', 'missing main HALT') if !defined($halt) || $p->{entry} > $halt;
+    my %entries;
+    for my $ins (@$code) {
+        my ($op, $index) = @$ins;
+        if ($op == 7 || $op == 9) {
+            $entries{$p->{constants}[$index]{address}} = 1;
+        }
+    }
+    my @entries = sort { $a <=> $b } keys %entries;
+    _fail('invalid_ir', 'deferred entry overlaps main program')
+        if grep { $_ <= $halt } @entries;
+    _fail('invalid_ir', 'unbound instructions after main HALT')
+        if $halt < $#$code && (!@entries || $entries[0] != $halt + 1);
+    my @ranges = ([0, $halt], map {
+        [$entries[$_], $_ == $#entries ? $#$code : $entries[$_ + 1] - 1]
+    } 0 .. $#entries);
+    for my $range (@ranges) {
+        my ($start, $end) = @$range;
+        my $terminal = $start == 0 ? 0 : 8;
+        _fail('invalid_ir', 'deferred body must end in RETURN')
+            if $code->[$end][0] != $terminal;
+        for my $pc ($start .. $end) {
+            my ($op, @a) = $code->[$pc]->@*;
+            _fail('invalid_ir', "unexpected terminal instruction at $pc")
+                if ($op == 0 || $op == 8) && $pc != $end;
+            my @targets = $op >= 2 && $op <= 4 ? ($a[0])
+                : $op == 11 || $op == 13 ? ($a[2]) : ();
+            if ($op == 18) {
+                my $loop = $p->{constants}[$a[0]];
+                push @targets, $loop->{break_address}, $loop->{continue_address};
+            }
+            _fail('invalid_ir', "branch crosses instruction range at $pc")
+                if grep { $_ < $start || $_ > $end } @targets;
+        }
+    }
+}
+
+sub _plain_data {
+    my ($value, $active) = @_;
+    return if !ref($value);
+    my $type = ref($value);
+    _fail('invalid_ir', 'program must contain only plain data')
+        if blessed($value) || ($type ne 'ARRAY' && $type ne 'HASH');
+    my $id = refaddr($value);
+    _fail('invalid_ir', 'cyclic program data') if $active->{$id};
+    local $active->{$id} = 1;
+    _plain_data($_, $active) for $type eq 'ARRAY' ? @$value : values %$value;
+}
+
+sub _word_record {
+    my ($w) = @_;
+    _fail('invalid_ir', 'invalid word record')
+        if ref($w) ne 'HASH' || ($w->{type} // '') ne 'word' || !defined($w->{raw})
+            || ref($w->{raw}) || ref($w->{parts}) ne 'ARRAY';
+    my $reconstructed = '';
+    for my $part ($w->{parts}->@*) {
+        _fail('invalid_ir', 'invalid word part')
+            if ref($part) ne 'HASH' || ($part->{type} // '') !~ /\A(?:text|arithmetic_expression|command_substitution)\z/;
+        my $key = $part->{type} eq 'text' ? 'raw'
+            : $part->{type} eq 'arithmetic_expression' ? 'expression' : 'source';
+        _fail('invalid_ir', 'invalid word part value') if !defined($part->{$key}) || ref($part->{$key});
+        $reconstructed .= $part->{type} eq 'text' ? $part->{$key}
+            : $part->{type} eq 'arithmetic_expression' ? '$((' . $part->{$key} . '))'
+            : '$(' . $part->{$key} . ')';
+    }
+    _fail('invalid_ir', 'word parts do not reconstruct raw spelling') if $reconstructed ne $w->{raw};
+}
+
+sub _frame {
+    my ($self, $program, $pc, $params, $scope, $kind) = @_;
+    return { runtime => $self, program => $program, pc => $pc, slots => [],
+        params => $params, scope => $scope, kind => $kind, menu => 'root' };
+}
+
+sub _status {
+    my ($self, $value) = @_;
+    $self->{env}{status} = $value;
+    $self->{env}{variables}{'?'} = "$value";
+}
+
+sub run {
+    my ($self, $input) = @_;
+    _fail('state', 'runtime environment is already running') if $self->{env}{active};
+    my $program = defined($input) ? _program($input) : $self->{program};
+    _fail('invalid_ir', 'no program supplied') if !$program;
+    my $engine = { frames => [], loops => [], steps => 0, status => 0 };
+    local $self->{running} = 1;
+    local $self->{env}{active} = 1;
+    $self->_status(0);
+    push $engine->{frames}->@*, $self->_frame($program, $program->{entry}, [], {}, 'main');
+    my $outcome = $self->_execute($engine);
+    return $self->_result($outcome);
+}
+
+sub _result {
+    my ($self, $outcome, $selected_key) = @_;
+    return {
+        status => $self->{env}{status}, outcome => $outcome // 'completed',
+        selected_key => $selected_key,
+        observations => dclone($self->{env}{observations}),
+        state => $self->{env}->snapshot,
+    };
+}
+
+sub snapshot {
+    my ($self) = @_;
+    return $self->{env}->snapshot;
+}
+
+sub boot_menu {
+    my ($self) = @_;
+    _fail('state', 'runtime environment is already running') if $self->{env}{active};
+    _fail('unsupported', 'menu selection callback is not configured') if !$self->{select};
+    local $self->{running} = 1;
+    local $self->{env}{active} = 1;
+    my $engine = { frames => [], loops => [], steps => 0 };
+    my ($menu, @path) = ('root');
+    my $selected_key;
+    my $selector = $self->{env}{variables}{default};
+    my @parts = defined($selector) ? split(/>/, $selector, -1) : ();
+    my $rounds = 0;
+    while (1) {
+        my $items = $self->{env}{menus}{$menu};
+        my $candidate = _candidate($items, $parts[0]);
+        my $context = bless {
+            path => [@path], selector => @parts ? join('>', @parts) : undef,
+            state => $self->{env}->snapshot,
+            resolved => $candidate ? 1 : 0,
+        }, 'GRUB::Config::Runtime::MenuContext';
+        my $response;
+        my $ok = eval {
+            $response = $self->{select}->(dclone($items), $candidate ? dclone($candidate) : undef, $context);
+            1;
+        };
+        if (!$ok) {
+            my $error = $@;
+            _fail('callback', "menu callback failed: $error", undef, $error);
+        }
+        _fail('callback', 'invalid menu selection response') if ref($response) ne 'HASH';
+        if (($response->{type} // '') eq 'input') {
+            _fail('limit', 'menu input limit exceeded') if ++$rounds > $self->{limits}{input_rounds};
+            my $input = $response->{input};
+            _fail('callback', 'invalid menu input') if ref($input) ne 'HASH';
+            if (($input->{type} // '') eq 'selector') {
+                _fail('callback', 'invalid menu selector') if !defined($input->{value}) || ref($input->{value});
+                @parts = split(/>/, $input->{value}, -1);
+                next;
+            }
+            if (($input->{type} // '') eq 'script') {
+                _fail('callback', 'invalid menu script') if !defined($input->{source}) || ref($input->{source});
+                _fail('unsupported', 'menu input compilation capability is not configured') if !$self->{compile_input};
+                my $program;
+                my $compiled = eval { $program = $self->{compile_input}->($input->{source}); 1 };
+                if (!$compiled) { my $error = $@; _fail('callback', "menu compilation failed: $error", undef, $error) }
+                $program = _program($program);
+                my $frame = $self->_frame($program, $program->{entry}, [], {}, 'input');
+                $frame->{menu} = $menu;
+                push $engine->{frames}->@*, $frame;
+                my $outcome = $self->_execute($engine);
+                return $self->_result($outcome, $selected_key) if $outcome eq 'boot_requested';
+                $selector = $self->{env}{variables}{default};
+                @parts = defined($selector) ? split(/>/, $selector, -1) : ();
+                next;
+            }
+            _fail('callback', 'unknown menu input type');
+        }
+        _fail('callback', 'invalid menu item selection')
+            if ($response->{type} // '') ne 'item' || !defined($response->{key}) || ref($response->{key});
+        my ($selected) = grep { $_->{key} eq $response->{key} } @$items;
+        _fail('callback', 'selected item is not in the current menu') if !$selected;
+        my $follow = $candidate && $candidate->{key} eq $selected->{key};
+        @parts = $follow ? @parts[1 .. $#parts] : ();
+        push $self->{env}{selected}->@*, $selected->{key};
+        $selected_key = $selected->{key};
+        my $binding = $self->{env}{bindings}{$selected->{key}};
+        if ($selected->{kind} eq 'submenu') {
+            push @path, $selected->{key};
+            $menu = $selected->{key};
+            if (!exists $self->{env}{menus}{$menu}) {
+                $self->{env}{menus}{$menu} = [];
+                my $frame = $self->_frame($binding->{program}, $binding->{address}, [], {}, 'menu');
+                $frame->{menu} = $menu;
+                push $engine->{frames}->@*, $frame;
+                my $outcome = $self->_execute($engine);
+                return $self->_result($outcome, $selected_key) if $outcome eq 'boot_requested';
+            }
+            next;
+        }
+        _fail('menu', 'selector continues beyond a menu entry') if @parts;
+        my $frame = $self->_frame($binding->{program}, $binding->{address}, [], {}, 'menu');
+        $frame->{menu} = $menu;
+        push $engine->{frames}->@*, $frame;
+        return $self->_result($self->_execute($engine), $selected_key);
+    }
+}
+
+sub _candidate {
+    my ($items, $selector) = @_;
+    return if !defined $selector;
+    if ($selector =~ /\A(?:0|[1-9][0-9]*)\z/) {
+        return $items->[$selector] if $selector < @$items;
+        return;
+    }
+    my @matches = grep { (defined($_->{grub_id}) && $_->{grub_id} eq $selector) || $_->{title} eq $selector } @$items;
+    return @matches == 1 ? $matches[0] : undef;
+}
+
+sub _execute {
+    my ($self, $engine) = @_;
+    while ($engine->{frames}->@*) {
+        my $frame = $engine->{frames}[-1];
+        my $rt = $frame->{runtime};
+        _fail('limit', 'instruction limit exceeded', $frame) if ++$engine->{steps} > $self->{limits}{instructions};
+        my $pc = $frame->{pc}++;
+        _fail('invalid_ir', 'execution fell outside the program', $frame)
+            if !_number($pc, scalar $frame->{program}{code}->@*);
+        my ($op, @a) = $frame->{program}{code}[$pc]->@*;
+        $frame->{last_pc} = $pc;
+        $frame->{last_opcode} = $op;
+        my $constants = $frame->{program}{constants};
+        if ($op == 0 || $op == 8) {
+            pop $engine->{frames}->@*;
+            $engine->{loops} = [grep { $_->{frame} != $frame } $engine->{loops}->@*];
+        } elsif ($op == 1 || $op == 20) {
+            my $rec = $constants->[$a[0]];
+            my $command = $op == 20 ? $rec->{command} : $rec;
+            my $name = $rt->_one($command->{name}{raw}, $frame);
+            my @argv;
+            for my $operand ($command->{operands}->@*) {
+                if ($operand->{type} eq 'word') {
+                    push @argv, $rt->_expand($operand->{raw}, $frame);
+                } else {
+                    _fail('unsupported', 'redirections are unsupported by the GRUB 2.12 profile', $frame);
+                }
+            }
+            if ($name eq 'break' || $name eq 'continue') {
+                $rt->_control($engine, $frame, $name, \@argv);
+                next;
+            }
+            my $context = bless { runtime => $rt, frame => $frame }, 'GRUB::Config::Runtime::Context';
+            my $request = { name => $name, argv => [@argv], redirections => [],
+                phase => 'execute', location => { pc => $pc, ast_path => $frame->{program}{source_map}[$pc]{ast_path} } };
+            my $callback = $name eq 'source' ? $rt->{source} : $rt->{dispatch};
+            _fail('unsupported', 'source callback is not configured', $frame) if !$callback;
+            my $response;
+            my $ok = eval {
+                $response = $name eq 'source'
+                    ? $callback->($rt->{env}, [@argv], $context)
+                    : $callback->($rt->{env}, $request, $context);
+                1;
+            };
+            if (!$ok) {
+                my $error = $@;
+                _fail('callback', "command callback failed: $error", $frame, $error);
+            }
+            _fail('callback', 'callback must return a hash', $frame) if ref($response) ne 'HASH';
+            if (($response->{type} // '') eq 'unhandled' && $name ne 'source') {
+                _fail('callback', 'unhandled response has extra fields', $frame)
+                    if keys(%$response) != 1;
+                my $binding = $rt->{env}{functions}{$name};
+                _fail('unsupported', "unknown command $name", $frame) if !$binding;
+                _fail('limit', 'frame limit exceeded', $frame) if $engine->{frames}->@* >= $self->{limits}{frames};
+                my $next = $rt->_frame($binding->{program}, $binding->{address}, \@argv, {}, 'function');
+                $next->{menu} = $frame->{menu};
+                push $engine->{frames}->@*, $next;
+                next;
+            }
+            if (exists $response->{action}) {
+                my $action = $response->{action};
+                _fail('callback', 'invalid callback action', $frame) if ref($action) ne 'HASH';
+                if (($action->{type} // '') eq 'execute_child') {
+                    _fail('callback', 'child action cannot include a status', $frame)
+                        if keys(%$response) != 1 || keys(%$action) != 2;
+                    my $child = $action->{child};
+                    _fail('callback', 'invalid source child', $frame)
+                        if !blessed($child) || !$child->isa(__PACKAGE__) || !$child->{parent}
+                            || refaddr($child->{parent}) != refaddr($rt) || $child->{scheduled}
+                            || refaddr($child->{env}) != refaddr($rt->{env});
+                    _fail('limit', 'frame limit exceeded', $frame) if $engine->{frames}->@* >= $self->{limits}{frames};
+                    $child->{scheduled} = 1;
+                    my $next = $child->_frame($child->{program}, $child->{program}{entry},
+                        [ $frame->{params}->@* ], $frame->{scope}, 'source');
+                    $next->{menu} = $frame->{menu};
+                    $next->{unknown_params} = $frame->{unknown_params} || $frame->{kind} eq 'menu';
+                    push $engine->{frames}->@*, $next;
+                    next;
+                }
+                if (($action->{type} // '') eq 'boot') {
+                    _fail('callback', 'invalid boot status', $frame) if !_number($response->{status});
+                    _fail('callback', 'invalid boot action response', $frame)
+                        if keys(%$response) != 2 || keys(%$action) != 2;
+                    _fail('callback', 'invalid boot observation', $frame) if ref($action->{observation}) ne 'HASH';
+                    push $rt->{env}{observations}->@*, dclone($action->{observation});
+                    $rt->_status($response->{status});
+                    return 'boot_requested';
+                }
+                _fail('callback', 'unknown callback action', $frame);
+            }
+            _fail('callback', 'invalid command status response', $frame)
+                if keys(%$response) != 1 || !_number($response->{status});
+            $rt->_status($response->{status});
+        } elsif ($op == 2) { $frame->{pc} = $a[0] }
+        elsif ($op == 3) { $frame->{pc} = $a[0] if $rt->{env}{status} == 0 }
+        elsif ($op == 4) { $frame->{pc} = $a[0] if $rt->{env}{status} != 0 }
+        elsif ($op == 5) { $self->_status($a[0]) }
+        elsif ($op == 6) { $self->_status($rt->{env}{status} == 0 ? 1 : 0) }
+        elsif ($op == 7) {
+            my $record = $constants->[$a[0]];
+            $rt->{env}{functions}{$record->{name}} = { program => $frame->{program}, address => $record->{address} };
+            $self->_status(0);
+        } elsif ($op == 9) {
+            $rt->_register_menu($constants->[$a[0]], $frame);
+            $self->_status(0);
+        } elsif ($op == 10) {
+            my @items = $a[2] eq 'positional' ? $frame->{params}->@*
+                : map { $rt->_expand($_->{raw}, $frame) } $constants->[$a[1]]->@*;
+            $frame->{slots}[$a[0]] = \@items;
+        } elsif ($op == 11) {
+            my $iter = $frame->{slots}[$a[0]];
+            _fail('invalid_ir', 'invalid iterator state', $frame) if ref($iter) ne 'ARRAY';
+            if (@$iter) { $rt->{env}->set_var($constants->[$a[1]], shift @$iter) }
+            else { $frame->{pc} = $a[2] }
+        } elsif ($op == 12) {
+            $frame->{slots}[$a[0]] = $rt->_one($constants->[$a[1]]{raw}, $frame);
+        } elsif ($op == 13) {
+            my $value = $frame->{slots}[$a[0]];
+            _fail('invalid_ir', 'invalid case selector', $frame) if !defined($value) || ref($value);
+            my $matched = 0;
+            for my $pattern ($constants->[$a[1]]->@*) {
+                if ($rt->_case_match($pattern->{raw}, $value, $frame)) { $matched = 1; last }
+            }
+            $frame->{pc} = $a[2] if !$matched;
+        } elsif ($op == 14) { undef $frame->{slots}[$a[0]] }
+        elsif ($op == 15) { _fail('unsupported', 'pipelines are unsupported by the GRUB 2.12 profile', $frame) }
+        elsif ($op == 16) { $frame->{slots}[$a[0]] = $rt->{env}{status} }
+        elsif ($op == 17) {
+            my $value = $frame->{slots}[$a[0]];
+            _fail('invalid_ir', 'invalid saved status', $frame) if !_number($value);
+            $self->_status($value);
+        } elsif ($op == 18) {
+            push $engine->{loops}->@*, { frame => $frame, descriptor => $constants->[$a[0]], scope => $frame->{scope} };
+        } elsif ($op == 19) {
+            my $loop = pop $engine->{loops}->@*;
+            _fail('invalid_ir', 'loop stack mismatch', $frame) if !$loop || $loop->{frame} != $frame;
+        }
+    }
+    return 'completed';
+}
+
+sub _control {
+    my ($self, $engine, $frame, $name, $argv) = @_;
+    if (@$argv > 1 || (@$argv && $argv->[0] !~ /\A[0-9]+\z/) || (@$argv && !$argv->[0])) {
+        $self->_status(1);
+        return;
+    }
+    $self->_status(0);
+    my @eligible = grep { $_->{scope} == $frame->{scope} } $engine->{loops}->@*;
+    return if !@eligible;
+    my $count = @$argv ? $argv->[0] : 1;
+    $count = @eligible if $count > @eligible;
+    my $target = $eligible[-$count];
+    while ($engine->{loops}[-1] != $target) {
+        my $inner = pop $engine->{loops}->@*;
+        undef $inner->{frame}{slots}[$_] for $inner->{descriptor}{owned_slots}->@*;
+    }
+    while ($engine->{frames}[-1] != $target->{frame}) {
+        pop $engine->{frames}->@*;
+    }
+    my $desc = $target->{descriptor};
+    for my $slot ($desc->{owned_slots}->@*) {
+        next if $slot == $desc->{status_slot};
+        next if defined($desc->{iterator_slot}) && $slot == $desc->{iterator_slot};
+        undef $target->{frame}{slots}[$slot];
+    }
+    $target->{frame}{slots}[ $desc->{status_slot} ] = 0;
+    $target->{frame}{pc} = $desc->{$name eq 'break' ? 'break_address' : 'continue_address'};
+}
+
+sub _one {
+    my ($self, $raw, $frame) = @_;
+    my @values = $self->_expand($raw, $frame);
+    _fail('expansion', 'expected exactly one expanded word', $frame) if @values != 1;
+    return $values[0];
+}
+
+sub _case_match {
+    my ($self, $raw, $value, $frame) = @_;
+    my ($quote, @tokens) = ('');
+    for (my $i = 0; $i < length $raw; ++$i) {
+        my $c = substr($raw, $i, 1);
+        if ($quote eq "'") {
+            if ($c eq "'") { $quote = '' } else { push @tokens, ['literal', $c] }
+            next;
+        }
+        if ($c eq "'" && !$quote) { $quote = "'"; next }
+        if ($c eq '"') { $quote = $quote eq '"' ? '' : '"'; next }
+        if ($c eq '\\') {
+            _fail('expansion', 'trailing escape in case pattern', $frame) if ++$i >= length $raw;
+            my $next = substr($raw, $i, 1);
+            if ($quote eq '"' && $next !~ /[\\\$"\n]/) { push @tokens, ['literal', '\\'] }
+            push @tokens, ['literal', $next] if $next ne "\n";
+            next;
+        }
+        _fail('unsupported', 'variable expansion in case patterns is not implemented', $frame) if $c eq '$';
+        _fail('unsupported', 'character classes in case patterns are not implemented', $frame)
+            if !$quote && $c eq '[';
+        push @tokens, !$quote && $c eq '*' ? ['star'] : !$quote && $c eq '?' ? ['any'] : ['literal', $c];
+    }
+    _fail('expansion', 'unterminated quote in case pattern', $frame) if $quote;
+    my ($v, $p, $star, $retry) = (0, 0, -1, 0);
+    while ($v < length $value) {
+        if ($p < @tokens && ($tokens[$p][0] eq 'any'
+                || ($tokens[$p][0] eq 'literal' && $tokens[$p][1] eq substr($value, $v, 1)))) {
+            ++$p; ++$v;
+        } elsif ($p < @tokens && $tokens[$p][0] eq 'star') {
+            $star = $p++; $retry = $v;
+        } elsif ($star >= 0) {
+            $p = $star + 1; $v = ++$retry;
+        } else {
+            return 0;
+        }
+    }
+    ++$p while $p < @tokens && $tokens[$p][0] eq 'star';
+    return $p == @tokens;
+}
+
+sub _expand {
+    my ($self, $raw, $frame) = @_;
+    my ($quote, $word, $present) = ('', '', 0);
+    for (my $i = 0; $i < length($raw); ++$i) {
+        my $c = substr($raw, $i, 1);
+        if ($quote eq "'") {
+            if ($c eq "'") { $quote = '' } else { $word .= $c }
+            $present = 1;
+            next;
+        }
+        if ($c eq "'" && !$quote) { $quote = "'"; $present = 1; next }
+        if ($c eq '"') { $quote = $quote eq '"' ? '' : '"'; $present = 1; next }
+        if ($c eq '\\') {
+            _fail('expansion', 'trailing escape', $frame) if ++$i >= length($raw);
+            my $next = substr($raw, $i, 1);
+            $word .= '\\' if $quote eq '"' && $next !~ /[\\\$"\n]/;
+            $word .= $next if $next ne "\n";
+            $present = 1 if $next ne "\n";
+            next;
+        }
+        if ($c eq '$') {
+            my $tail = substr($raw, $i + 1);
+            _fail('unsupported', 'command or arithmetic substitution is not implemented', $frame)
+                if $tail =~ /^\(/;
+            my ($name, $length);
+            if ($tail =~ /^\{([^}]+)\}/) { ($name, $length) = ($1, length($1) + 2) }
+            elsif ($tail =~ /^([A-Za-z_][A-Za-z_0-9]*|[0-9]+|[?#*@])/) { ($name, $length) = ($1, length($1)) }
+            else { $word .= '$'; $present = 1; next }
+            $i += $length;
+            _fail('unsupported', 'positional list expansion is not implemented', $frame) if $name eq '@' || $name eq '*';
+            _fail('unsupported', 'the zero positional parameter is not implemented', $frame) if $name eq '0';
+            _fail('unsupported', 'menu positional parameters are not implemented', $frame)
+                if ($frame->{kind} eq 'menu' || $frame->{unknown_params})
+                    && ($name eq '#' || $name =~ /\A[0-9]+\z/);
+            my $value = $name eq '#' ? scalar($frame->{params}->@*)
+                : $name =~ /\A[0-9]+\z/ ? ($frame->{params}[$name - 1] // '')
+                : ($self->{env}{variables}{$name} // '');
+            _fail('unsupported', 'unquoted variable splitting is not implemented', $frame)
+                if !$quote && $value =~ /\s/;
+            $word .= $value;
+            $present = 1 if $quote || length $value;
+            next;
+        }
+        $word .= $c;
+        $present = 1;
+    }
+    _fail('expansion', 'unterminated quote', $frame) if $quote;
+    return $present ? ($word) : ();
+}
+
+sub _register_menu {
+    my ($self, $record, $frame) = @_;
+    my @words = map { $self->_expand($_->{raw}, $frame) } $record->{header}->@*;
+    shift @words;
+    _fail('menu', 'missing menu title', $frame) if !@words;
+    my $title = shift @words;
+    my $id;
+    my @classes;
+    while (@words) {
+        my $word = shift @words;
+        if ($word eq '--id') {
+            _fail('menu', 'missing menu id', $frame) if !@words;
+            _fail('unsupported', 'multiple menu ids are not supported', $frame) if defined $id;
+            $id = shift @words;
+        }
+        elsif ($word =~ /\A--id=(.*)\z/) {
+            _fail('unsupported', 'multiple menu ids are not supported', $frame) if defined $id;
+            $id = $1;
+        }
+        elsif ($word eq '--class') {
+            _fail('menu', 'missing menu class', $frame) if !@words;
+            push @classes, shift @words;
+        }
+        elsif ($word =~ /\A--class=(.*)\z/) { push @classes, $1 }
+        else { _fail('unsupported', "unsupported menu header: $word", $frame) }
+    }
+    my $key = 'menu-' . ++$self->{env}{next_key};
+    my $menu = $self->{env}{menus}{$frame->{menu}};
+    my $public = { key => $key, kind => $record->{kind}, title => $title, grub_id => $id,
+        index => scalar(@$menu), parent => $frame->{menu} eq 'root' ? undef : $frame->{menu},
+        options => { class => \@classes },
+        location => { pc => $frame->{last_pc}, ast_path => $frame->{program}{source_map}[$frame->{last_pc}]{ast_path} } };
+    push @$menu, $public;
+    $self->{env}{bindings}{$key} = { program => $frame->{program}, address => $record->{address} };
+}
+
+package GRUB::Config::Runtime::Environment;
+
+use v5.38;
+use Storable qw(dclone);
+
+sub _key {
+    my ($key) = @_;
+    die "invalid variable name\n" if !defined($key) || ref($key) || $key !~ /\A[A-Za-z_][A-Za-z_0-9]*\z/;
+}
+sub _read_key {
+    my ($key) = @_;
+    return if defined($key) && !ref($key) && $key eq '?';
+    _key($key);
+}
+sub get_var { _read_key($_[1]); $_[0]{variables}{$_[1]} }
+sub has_var { _read_key($_[1]); exists $_[0]{variables}{$_[1]} }
+sub set_var { _key($_[1]); die "invalid variable value\n" if !defined($_[2]) || ref($_[2]); $_[0]{variables}{$_[1]} = "$_[2]" }
+sub unset_var { _key($_[1]); delete $_[0]{variables}{$_[1]} }
+sub get_persistent { _key($_[1]); $_[0]{persistent}{$_[1]} }
+sub set_persistent { _key($_[1]); die "invalid persistent value\n" if !defined($_[2]) || ref($_[2]); $_[0]{persistent}{$_[1]} = "$_[2]" }
+sub unset_persistent { _key($_[1]); delete $_[0]{persistent}{$_[1]} }
+sub snapshot { dclone({ variables => $_[0]{variables}, persistent => $_[0]{persistent}, menus => $_[0]{menus} }) }
+
+package GRUB::Config::Runtime::Context;
+use v5.38;
+use Storable qw(dclone);
+sub interpreter { $_[0]{runtime} }
+sub record_observation { die "observation must be a hash\n" if ref($_[1]) ne 'HASH'; push $_[0]{runtime}{env}{observations}->@*, dclone($_[1]) }
+sub write_output { die "output channels are not implemented\n" }
+
+package GRUB::Config::Runtime::MenuContext;
+use v5.38;
+use Storable qw(dclone);
+sub path { [$_[0]{path}->@*] }
+sub selector { $_[0]{selector} }
+sub resolved { $_[0]{resolved} }
+sub state { dclone($_[0]{state}) }
+
+package GRUB::Config::Runtime::Error;
+use v5.38;
+use overload '""' => sub { $_[0]{kind} . ': ' . $_[0]{message} . "\n" }, fallback => 1;
+
+1;
+
+__END__
+
+=head1 NAME
+
+GRUB::Config::Runtime - partial GRUB-IR interpreter
+
+=head1 DESCRIPTION
+
+Requires Perl 5.38. Pipelines and redirections are rejected during IR
+validation because they are not supported by the upstream GRUB 2.12 grammar.
+This implementation remains incomplete: some case patterns, positional
+expansion, substitution evaluators, and menu header and parameter handling
+are not fully implemented. Unsupported operations raise errors rather than
+guessing.
+It must not be used to predict a boot kernel.
+
+=cut

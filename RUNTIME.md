@@ -1,0 +1,451 @@
+# GRUB configuration interpreter design
+
+## Purpose and boundary
+
+Implement `GRUB::Config::Runtime` in Perl 5.38 or newer, consuming GRUB-IR
+version 3 as defined in `OPCODES.md`. The runtime executes instructions,
+maintains environment and menu state, expands words, and delegates commands and
+menu interaction to explicitly supplied callbacks.
+
+This is not execution of Perl or host shell code. Configuration input cannot
+install callbacks. Persistent GRUB effects are represented in memory; no live
+boot state is modified. A separate integration layer supplies simulated devices,
+files, environment-block contents, command behavior, and boot observations.
+The interpreter alone does not claim to predict a kernel.
+
+This document defines the intended runtime under the restricted opcode
+contract in `OPCODES.md`. The current implementation is partial; the status
+below describes its actual boundary.
+
+## Implementation status
+
+`lib/GRUB/Config/Runtime.pm` implements a subset of this design, not a
+GRUB 2.12-compatible boot predictor. It has not been validated against Debian
+13's GRUB. In particular:
+
+* Execution supports command callbacks, functions, source children, loop
+  control, state snapshots, and basic menu registration and selection.
+  `boot_menu` resolves unique indexes, IDs, and titles, including `>`-separated
+  submenu paths. Missing or ambiguous candidates are offered as unresolved;
+  no GRUB fallback policy is assumed. Menu headers support only titles,
+  `--id`, and `--class`; menu positional parameters are not implemented.
+* Selector replacement input is supported. Script replacement input requires an
+  explicit `compile_input => sub ($source) { ... }` callback returning a
+  complete GRUB-IR program. It is not enabled by default.
+* Word handling is incomplete. Positional-list expansions (`$@` and `$*`),
+  the zero positional parameter, unquoted values containing whitespace, and
+  arithmetic and command substitutions fail explicitly. The current quote and
+  variable rules are not verified against the target GRUB. Case patterns
+  support literals, `*`, and `?`; character classes and variable expansions
+  in patterns fail explicitly.
+* Pipeline opcode 15 and redirection operands are rejected during IR
+  validation, even in unreachable instructions. The compiler rejects the
+  corresponding AST constructs. Upstream GRUB 2.12 declares `|`, `<`, and
+  `>` tokens but has no pipeline or redirection grammar productions. Quoted
+  and escaped characters remain ordinary word content. Debian-specific
+  patches have not been verified. See `OPCODES.md` for the compatibility impact
+  on older GRUB-IR version 3 programs and other known grammar differences.
+* Virtual channels and captured output are not implemented. There is currently
+  no arithmetic or substitution evaluator integration.
+* IR validation rejects non-plain/cyclic data and checks opcode operands,
+  supported constant shapes, word consistency, and instruction ranges. It
+  does not yet provide every validation or error detail described below and
+  must not be treated as a security boundary for untrusted programs.
+
+The remaining sections describe the intended design, including features not yet
+implemented. Use `$runtime->snapshot` to inspect copied environment state after
+an error. Neither the interpreter nor its current menu resolution should be used
+to predict a boot kernel until the gaps are resolved and target compatibility is
+verified.
+
+## Public interface
+
+```perl
+my $runtime = GRUB::Config::Runtime->new(
+    variables   => { default => '0', prefix => '/boot/grub' },
+    persistent  => { saved_entry => 'debian' },
+    dispatch_command => \&dispatch_command,
+    source_command   => \&handle_source,
+    select_menu => \&select_menu,
+    limits      => {
+        instructions => 100_000,
+        frames       => 64,
+        input_rounds => 100,
+    },
+);
+
+my $result = $runtime->run($program);
+my $boot_result = $runtime->boot_menu;
+```
+
+The constructor requires a generic `dispatch_command` callback rather than a
+fixed command registry. `source_command` is a separate, optional callback used
+for the expanded command name `source`.
+
+An additional constructor binds a child program to an existing interpreter:
+
+```perl
+my $child = GRUB::Config::Runtime->new_child(
+    opcodes => $program,
+    parent  => $runtime,
+);
+```
+
+`opcodes` is a complete GRUB-IR program, not only its `code` array. Construction
+validates the program but executes nothing. The child shares the parent's actual
+environment object, including variables, persistent state, function bindings,
+menu contexts and observations; it does not copy or merge that environment.
+It inherits the same callback references, integration capabilities, current
+menu context and run-wide limits. It has its own program, PC and slots.
+This constructor implements source semantics, not substitution isolation.
+
+Outside an active run, `$child->run` executes its bound program. During a
+callback, return the child in an `execute_child` action instead of calling
+`run` recursively. The engine suspends the parent and schedules the child's
+frame, preserving the shared loop scope and the parent's positional arguments
+for source execution. A child cannot override callbacks or reset resource limits.
+
+`run` executes a configuration and returns its status and a state snapshot.
+`boot_menu` resolves a default, invokes the selection callback, and enters the
+chosen body; it is a distinct operation, not an automatic consequence of every
+`HALT`. Sourced scripts and substitutions must not accidentally trigger menus.
+
+Both return:
+
+```perl
+{
+    status       => 0,
+    outcome      => 'completed', # or 'boot_requested'
+    selected_key => undef,       # runtime menu key, when applicable
+    observations => [...],
+    state        => SNAPSHOT,
+}
+```
+
+An ordinary nonzero GRUB command status is a valid completed result. Invalid IR,
+unsupported semantics, exhausted limits, and callback failures raise structured
+runtime exceptions instead of returning success-shaped results.
+
+## State ownership
+
+The runtime owns:
+
+* A variable map of strings, with unset values distinguishable from empty
+  strings, and an in-memory persistent-environment map.
+* Runtime function bindings, menu contexts, registered items, selected-item
+  history, and boot observations.
+* Execution frames, active loop contexts, transient channels, instruction
+  counters, and callbacks configured by the host.
+
+The root interpreter copies the caller's initial maps into an environment
+object. A source child shares that same object by identity. Programs are validated and retained as
+immutable runtime-owned data; callbacks receive snapshots, not writable internal
+hashes. State changes go through a restricted context API.
+
+Each execution frame contains its owning program, PC, slots, positional
+arguments, return continuation, channel context, menu context, and loop-scope
+identity. Continuations carry both a program reference and an address.
+
+Functions get fresh slots and positional arguments, share variables and
+function bindings, and start a fresh loop-control scope. Sourced configurations
+share variables and the caller's loop scope but have their own program and
+slots. Command substitutions require isolated state contexts; changes there
+must not merge into their parent. The integration must reject unsupported
+isolation behavior rather than approximate it.
+
+The status is interpreter state exposed as the special variable `?`; updates
+from opcode execution and command completion keep it consistent. Positional
+variables, `#`, `*`, and `@` derive from the current frame, not ordinary map
+entries. Protected special variables cannot be overwritten through `set_var`.
+
+## Instruction engine
+
+Validate format/version, opcode arity, constant schemas, address and slot bounds,
+deferred-body entries, and source-map shape before execution. Reject unknown
+opcodes and malformed records. Validation must include the loop and registration
+records, not only instruction operands. Reject reserved opcode 15 and
+redirection operands in any instruction before execution.
+
+Use an iterative PC loop and an explicit frame stack. Numeric opcode dispatch
+uses a fixed implementation table or direct dispatch; it never uses string
+`eval`. Branches use instruction indexes. Suspended operations retain a
+continuation and resume only after the child operation completes.
+
+Implement all non-reserved opcodes in `OPCODES.md`, including status
+preservation, deferred registration, and frame-local slots. `HALT` finishes a configuration frame;
+`RETURN` finishes a deferred body. Finishing a frame removes its loop contexts
+and transient resources. Function/menu bindings retain owning programs as long
+as their bodies remain callable.
+
+`LOOP_ENTER`, `LOOP_LEAVE`, and `LOOP_CONTROL` follow the version 3 contract.
+Transfers clear exited temporary state and unwind sourced-script frames when
+necessary. They never cross a function loop scope. Dynamic or
+quoted commands resolving to `break` or `continue` use the same mechanism.
+
+Instruction and frame limits apply across child programs, callback-requested
+execution, substitutions, and menus, not separately to each nested run.
+Callbacks are synchronous in the initial implementation. Host callback time
+limits are a separate responsibility; instruction budgets cannot interrupt
+arbitrary Perl code.
+
+## Word expansion
+
+One shared word evaluator handles command names, arguments, menu headers,
+iterator words, case selectors, and patterns. Its modes are:
+
+* `arguments`: return zero or more argument strings with correct quoting and
+  field boundaries.
+* `single`: require exactly one value, for command names and selectors; zero
+  or multiple values are explicit errors.
+* `pattern`: retain quote/escape information required by the pattern matcher.
+
+Raw spelling is authoritative because some IR positions carry only text parts.
+The evaluator scans quoting and escapes uniformly; it must not evaluate the
+same expansion again from both `raw` and `parts`. Structured parts provide
+validated boundaries where available, not pre-expanded values.
+
+Support literal text, single/double quotes, escaped characters and line
+continuations, `$name`/`${name}`, positional parameters, and special variables.
+Preserve quoted empty arguments and the differing behavior of `"$@"` and
+`"$*"`. Do not adopt POSIX shell field-splitting or globbing assumptions without
+checking the target GRUB semantics.
+
+Device-qualified paths such as `(hd0,gpt1)/vmlinuz` remain strings. Device lookup
+is a command/integration concern, not word evaluation.
+
+Arithmetic and command substitutions require explicit evaluators:
+
+* An arithmetic evaluator receives the expression and restricted variable
+  access, returns a string, and never uses Perl `eval` on input.
+* A substitution evaluator parses and compiles the stored source through the
+  supplied compilation capability, executes it with captured transient output,
+  and returns the resulting text using documented target-language newline and
+  quoting rules.
+
+Missing evaluators produce unsupported-operation errors when encountered.
+Parser acceptance of opaque substitution syntax is not proof that the target
+GRUB version supports it. The implementation must document its supported
+language profile and verify its rules against that target.
+
+Case matching uses a dedicated pattern matcher on expanded, quote-aware
+patterns, not direct interpolation into Perl regexes. Optional filesystem
+globbing likewise requires an explicit simulated-filesystem capability.
+
+## Generic command dispatch
+
+The host supplies one callback invoked for each non-reserved command using its
+expanded name. The interpreter does not cache handler availability or copy a
+command registry. No host process execution or shell fallback is provided.
+
+```perl
+sub dispatch_command ($environment, $request, $context) {
+    # $request is an immutable snapshot:
+    # { name => STRING, argv => [STRING, ...],
+    #   redirections => [], phase => STRING, location => LOCATION }
+    return { status => 0 };
+}
+```
+
+`$environment` is a restricted mutable handle to the current environment, not
+a snapshot; the request is a snapshot. `$context` supplies channel operations,
+the current interpreter, location and permitted scheduling capabilities.
+Children use the same dispatch callback reference.
+
+The callback may maintain its own dynamic handler map or another resolution
+mechanism. For example, handling `insmod` may add simulated module commands to
+that map; subsequent dispatch calls, including calls from source children,
+immediately see them. Loading a simulated module does not load arbitrary host
+code or let configuration text create Perl callbacks.
+
+The runtime expands word operands before calling the handler. The request's
+`redirections` array is retained for API compatibility but is always empty:
+redirection operands are rejected during validation. No target is opened on
+the host. Output channels are not currently implemented.
+
+Resolve interpreter-reserved control operations first, then the explicit
+`source` handler, then call generic dispatch. The generic callback returns
+`{ type => 'unhandled' }` only when it does not recognize the name; the runtime
+then checks runtime function bindings. A recognized command's nonzero status
+does not trigger function fallback. If neither mechanism handles the name,
+raise an unsupported-operation error. This keeps functions from overriding
+interpreter loop control or source semantics. Any further target-specific command-name behavior,
+such as assignment commands, must be explicitly implemented, not silently
+inferred for unknown names.
+
+The environment handle offers `get_var`, `has_var`, `set_var`, `unset_var`,
+`get_persistent`, `set_persistent`, and `unset_persistent`. The context offers
+`write_output`, `record_observation`, and access to the current interpreter.
+Values and names are validated. Handles must refer to the current runtime
+context so any future isolated substitution cannot mutate its parent's maps.
+
+Callbacks return a validated tagged response:
+
+```perl
+{ status => NONNEGATIVE_INTEGER }
+{ type => 'unhandled' } # generic dispatch only
+{ action => {
+    type => 'execute_child', child => CHILD_INTERPRETER,
+} }
+{ status => NONNEGATIVE_INTEGER, action => {
+    type => 'boot', observation => BOOT_RECORD,
+} }
+```
+
+`execute_child` suspends the caller and schedules a validated child interpreter;
+its completion status becomes the command's status. Validate that the child was
+constructed for the current interpreter, shares its environment and callbacks,
+and has not already been scheduled. No preliminary status is returned for this
+action. `boot` terminates the
+emulation with a boot observation, without booting anything. It is distinct
+from recording a `linux` command: loading a kernel need not terminate a body.
+
+Invalid callback results and callback exceptions abort with location-bearing
+errors. A handler's reported command failure remains an ordinary nonzero
+status. Missing command handlers are unsupported-operation errors, never
+successful no-ops.
+
+Environment commands such as `set`, `load_env`, and `save_env` are generic-dispatch
+implementations using this API. `save_env` updates the in-memory persistent map;
+it does not write the system's environment block.
+
+## Explicit source command handler
+
+The runtime invokes the configured source callback after expanding `source`
+arguments:
+
+```perl
+sub handle_source ($environment, $argv, $context) {
+    # $argv is an immutable array of expanded source arguments.
+    # The path is normally $argv->[0]; validate arity for the target profile.
+    my $text = $virtual_files->read_source($environment, $argv);
+    my $ast = GRUB::Config::Parser->parse($text);
+    my $program = GRUB::Config::Compiler->compile($ast);
+    my $child = GRUB::Config::Runtime->new_child(
+        opcodes => $program,
+        parent  => $context->interpreter,
+    );
+    return { action => { type => 'execute_child', child => $child } };
+}
+```
+
+The callback receives the current shared environment and all expanded source
+arguments, not a path guessed by the interpreter. The integration supplies
+`$virtual_files`; it resolves paths using that environment and never reads host
+files implicitly. Parsing and compilation occur only in the explicit handler,
+not while compiling the containing configuration.
+
+On child completion, its variable changes, saved-state updates, functions and
+menu registrations are already visible in the parent because the environment
+is shared. Only the child's execution frame is removed; shared registrations
+retain their owning program. Resume the parent with the child's status.
+
+A loop transfer from a source child may unwind back into the parent using the
+version 3 loop context; it must not resume the suspended source command after
+that transfer. Exceptions unwind frames without rolling back already-applied
+shared state. Missing source capability is an explicit
+unsupported-operation error, not generic-dispatch fallback. A source handler
+may report an ordinary nonzero status for a modeled command failure, but must
+not conceal parsing, compilation or unexpected I/O failures.
+
+## Menu registration and identity
+
+`REGISTER_MENU` evaluates header words when reached, validates the supported
+header options, and appends an item to the active menu context. It records:
+
+```perl
+{
+    key       => 'menu-17',       # opaque runtime identity, not a GRUB ID
+    kind      => 'menuentry',    # or 'submenu'
+    title     => 'Debian',
+    grub_id   => 'debian',       # undef if absent
+    index     => 0,              # index within this menu context
+    parent    => undef,          # parent submenu runtime key
+    options   => {...},
+    location  => LOCATION,
+    # owning program/body address are private execution bindings
+}
+```
+
+Stable runtime keys distinguish duplicate titles and GRUB IDs. Registration
+order determines indexes. Unknown header options affecting behavior are errors,
+not ignored. Selecting a submenu enters its deferred body in a child menu
+context; only then are its items registered. Retain the context for navigating
+back without executing its body twice. The selected entry's positional
+arguments and special selection variables must follow the chosen GRUB profile.
+
+## Default resolution and selection callback
+
+Resolve the current context's active `default` variable, not
+`/etc/default/grub`. Configuration execution is responsible for loading
+`next_entry`, consulting `saved_entry`, and assigning `default`; the menu
+resolver must not apply those precedence rules a second time.
+
+The resolver accepts numeric indexes, exact GRUB IDs, titles, and submenu
+selector paths according to the target profile. A path may require entering
+submenu bodies to resolve its next component. Missing/stale selectors and
+duplicates must follow an explicitly documented fallback policy. Until that
+policy is verified against GRUB, report an unresolved selection instead of
+guessing. Record whether the candidate came from an explicit selector or a
+verified fallback.
+
+```perl
+sub select_menu ($items, $selected, $context) {
+    # $items: immutable array of public item snapshots for the current menu.
+    # $selected: candidate item snapshot, or undef if unresolved.
+    return { type => 'item', key => $selected->{key} };
+}
+```
+
+The first two callback arguments are the menu list and configured selection.
+The restricted third argument gives menu path, resolution diagnostics, and
+read-only environment access. The callback may return either an actual item or
+replacement input:
+
+```perl
+{ type => 'item', key => RUNTIME_KEY }
+{ type => 'input', input => { type => 'selector', value => STRING } }
+{ type => 'input', input => { type => 'script', source => STRING } }
+```
+
+For `item`, validate that the key belongs to the offered current menu snapshot.
+Never accept a caller-supplied body address. For selector input, resolve it and
+offer the resulting selection in the next callback round. For script input,
+parse and compile the replacement configuration commands through an explicit
+capability, execute them in the current menu/runtime context, then recompute
+the candidate and call the callback again. Script input is GRUB input, not host
+shell or Perl code. The replacement-input compilation capability is disabled
+unless supplied by the host.
+
+Count each replacement-input round against `input_rounds`. Invalid responses,
+unresolved item references, and exhausted limits are explicit errors.
+When the callback accepts an item, enter its private body binding; for a
+submenu, build/offer its child menu. Do not consult timeout or poll real user
+input in unattended mode. An unattended callback simply accepts a resolved
+candidate or raises an unresolved-selection error.
+
+## Errors, observations, and verification
+
+Structured errors contain `kind`, `message`, program/frame identity, PC,
+opcode, and AST path where available. Preserve callback exception causes.
+Runtime state snapshots and observations remain available for diagnosis after
+failure; exceptions do not claim a successful boot prediction.
+
+Test2 tests should cover instruction/status behavior, frame and loop unwinding,
+shared versus isolated state, quoting and expansion boundaries, rejection of
+pipeline and redirection IR, callback errors and missing capabilities, runtime menu
+registration, duplicate identities, submenu paths, replacement input, and
+limits. Use inert callbacks and virtual files, never the machine's boot state.
+Also verify shared-environment identity in source children, nested source
+execution, source-to-parent loop transfers, retained child function bindings,
+and newly available commands after simulated `insmod` dispatch.
+
+Compatibility tests against the target GRUB version and representative Debian
+configurations are required before asserting next-kernel correctness. In
+particular, verify word semantics, menu fallback, header parsing, persistent
+state behavior, and command precedence rather than relying solely on the
+compiler's control-flow runner.
+
+Opcode 15 remains reserved for compatibility with the version 3 numbering.
+Menu selection is orchestration after configuration execution, while variables,
+callbacks and virtual capabilities are interpreter state, not constants in
+compiled programs.
