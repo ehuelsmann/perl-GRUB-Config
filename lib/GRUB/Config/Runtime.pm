@@ -256,6 +256,11 @@ sub _status {
     $self->{env}{variables}{'?'} = "$value";
 }
 
+sub _invert_status {
+    my ($self) = @_;
+    $self->_status($self->{env}{status} == 0 ? 1 : 0);
+}
+
 sub run {
     my ($self, $input) = @_;
     _fail('state', 'runtime environment is already running') if $self->{env}{active};
@@ -356,7 +361,8 @@ sub boot_menu {
             $menu = $selected->{key};
             if (!exists $self->{env}{menus}{$menu}) {
                 $self->{env}{menus}{$menu} = [];
-                my $frame = $self->_frame($binding->{program}, $binding->{address}, [], {}, 'menu');
+                my $frame = $self->_frame($binding->{program}, $binding->{address},
+                    [ $binding->{params}->@* ], {}, 'menu');
                 $frame->{menu} = $menu;
                 push $engine->{frames}->@*, $frame;
                 my $outcome = $self->_execute($engine);
@@ -365,7 +371,8 @@ sub boot_menu {
             next;
         }
         _fail('menu', 'selector continues beyond a menu entry') if @parts;
-        my $frame = $self->_frame($binding->{program}, $binding->{address}, [], {}, 'menu');
+        my $frame = $self->_frame($binding->{program}, $binding->{address},
+            [ $binding->{params}->@* ], {}, 'menu');
         $frame->{menu} = $menu;
         push $engine->{frames}->@*, $frame;
         return $self->_result($self->_execute($engine), $selected_key);
@@ -399,6 +406,7 @@ sub _execute {
         if ($op == 0 || $op == 8) {
             pop $engine->{frames}->@*;
             $engine->{loops} = [grep { $_->{frame} != $frame } $engine->{loops}->@*];
+            $rt->_invert_status if $frame->{invert_return};
         } elsif ($op == 1 || $op == 20) {
             my $rec = $constants->[$a[0]];
             my $command = $op == 20 ? $rec->{command} : $rec;
@@ -411,8 +419,16 @@ sub _execute {
                     _fail('unsupported', 'redirections are unsupported by the GRUB 2.12 profile', $frame);
                 }
             }
+            my $invert = $name eq '!';
+            if ($invert) {
+                if (!@argv) {
+                    $rt->_status(18);
+                    next;
+                }
+                $name = shift @argv;
+            }
             if ($name eq 'break' || $name eq 'continue') {
-                $rt->_control($engine, $frame, $name, \@argv);
+                $rt->_control($engine, $frame, $name, \@argv, $invert);
                 next;
             }
             my $context = bless { runtime => $rt, frame => $frame }, 'GRUB::Config::Runtime::Context';
@@ -440,6 +456,7 @@ sub _execute {
                 _fail('limit', 'frame limit exceeded', $frame) if $engine->{frames}->@* >= $self->{limits}{frames};
                 my $next = $rt->_frame($binding->{program}, $binding->{address}, \@argv, {}, 'function');
                 $next->{menu} = $frame->{menu};
+                $next->{invert_return} = $invert;
                 push $engine->{frames}->@*, $next;
                 next;
             }
@@ -459,7 +476,7 @@ sub _execute {
                     my $next = $child->_frame($child->{program}, $child->{program}{entry},
                         [ $frame->{params}->@* ], $frame->{scope}, 'source');
                     $next->{menu} = $frame->{menu};
-                    $next->{unknown_params} = $frame->{unknown_params} || $frame->{kind} eq 'menu';
+                    $next->{invert_return} = $invert;
                     push $engine->{frames}->@*, $next;
                     next;
                 }
@@ -477,6 +494,7 @@ sub _execute {
             _fail('callback', 'invalid command status response', $frame)
                 if keys(%$response) != 1 || !_number($response->{status});
             $rt->_status($response->{status});
+            $rt->_invert_status if $invert;
         } elsif ($op == 2) { $frame->{pc} = $a[0] }
         elsif ($op == 3) { $frame->{pc} = $a[0] if $rt->{env}{status} == 0 }
         elsif ($op == 4) { $frame->{pc} = $a[0] if $rt->{env}{status} != 0 }
@@ -526,12 +544,15 @@ sub _execute {
 }
 
 sub _control {
-    my ($self, $engine, $frame, $name, $argv) = @_;
-    if (@$argv > 1 || (@$argv && $argv->[0] !~ /\A[0-9]+\z/) || (@$argv && !$argv->[0])) {
-        $self->_status(1);
+    my ($self, $engine, $frame, $name, $argv, $invert) = @_;
+    if (@$argv > 1 || (@$argv && $argv->[0] !~ /\A[0-9]+\z/)
+            || (@$argv && $argv->[0] !~ /[1-9]/)) {
+        $self->_status(18);
+        $self->_invert_status if $invert;
         return;
     }
     $self->_status(0);
+    $self->_invert_status if $invert;
     my @eligible = grep { $_->{scope} == $frame->{scope} } $engine->{loops}->@*;
     return if !@eligible;
     my $count = @$argv ? $argv->[0] : 1;
@@ -542,7 +563,8 @@ sub _control {
         undef $inner->{frame}{slots}[$_] for $inner->{descriptor}{owned_slots}->@*;
     }
     while ($engine->{frames}[-1] != $target->{frame}) {
-        pop $engine->{frames}->@*;
+        my $removed = pop $engine->{frames}->@*;
+        $self->_invert_status if $removed->{invert_return};
     }
     my $desc = $target->{descriptor};
     for my $slot ($desc->{owned_slots}->@*) {
@@ -550,7 +572,7 @@ sub _control {
         next if defined($desc->{iterator_slot}) && $slot == $desc->{iterator_slot};
         undef $target->{frame}{slots}[$slot];
     }
-    $target->{frame}{slots}[ $desc->{status_slot} ] = 0;
+    $target->{frame}{slots}[ $desc->{status_slot} ] = $self->{env}{status};
     $target->{frame}{pc} = $desc->{$name eq 'break' ? 'break_address' : 'continue_address'};
 }
 
@@ -633,9 +655,6 @@ sub _expand {
             $i += $length;
             _fail('unsupported', 'positional list expansion is not implemented', $frame) if $name eq '@' || $name eq '*';
             _fail('unsupported', 'the zero positional parameter is not implemented', $frame) if $name eq '0';
-            _fail('unsupported', 'menu positional parameters are not implemented', $frame)
-                if ($frame->{kind} eq 'menu' || $frame->{unknown_params})
-                    && ($name eq '#' || $name =~ /\A[0-9]+\z/);
             my $value = $name eq '#' ? scalar($frame->{params}->@*)
                 : $name =~ /\A[0-9]+\z/ ? ($frame->{params}[$name - 1] // '')
                 : ($self->{env}{variables}{$name} // '');
@@ -656,14 +675,15 @@ sub _register_menu {
     my ($self, $record, $frame) = @_;
     my @words = map { $self->_expand($_->{raw}, $frame) } $record->{header}->@*;
     shift @words;
-    _fail('menu', 'missing menu title', $frame) if !@words;
-    my $title = shift @words;
     my $id;
-    my @classes;
+    my (@classes, @params);
+    my $end_options = 0;
     while (@words) {
         my $word = shift @words;
-        if ($word eq '--id') {
-            _fail('menu', 'missing menu id', $frame) if !@words;
+        if ($end_options) { push @params, $word }
+        elsif ($word eq '--') { $end_options = 1 }
+        elsif ($word eq '--id') {
+            _fail('menu', 'missing menu id', $frame) if !@words || $words[0] =~ /\A-/;
             _fail('unsupported', 'multiple menu ids are not supported', $frame) if defined $id;
             $id = shift @words;
         }
@@ -672,12 +692,18 @@ sub _register_menu {
             $id = $1;
         }
         elsif ($word eq '--class') {
-            _fail('menu', 'missing menu class', $frame) if !@words;
+            _fail('menu', 'missing menu class', $frame) if !@words || $words[0] =~ /\A-/;
             push @classes, shift @words;
         }
         elsif ($word =~ /\A--class=(.*)\z/) { push @classes, $1 }
-        else { _fail('unsupported', "unsupported menu header: $word", $frame) }
+        elsif ($word =~ /\A--(?:users|hotkey|source|unrestricted|help|usage)(?:=|\z)/
+            || $word =~ /\A-[hu]+\z/) {
+            _fail('unsupported', "unsupported menu header: $word", $frame);
+        }
+        else { push @params, $word }
     }
+    _fail('menu', 'missing menu title', $frame) if !@params;
+    my $title = $params[0];
     my $key = 'menu-' . ++$self->{env}{next_key};
     my $menu = $self->{env}{menus}{$frame->{menu}};
     my $public = { key => $key, kind => $record->{kind}, title => $title, grub_id => $id,
@@ -685,7 +711,9 @@ sub _register_menu {
         options => { class => \@classes },
         location => { pc => $frame->{last_pc}, ast_path => $frame->{program}{source_map}[$frame->{last_pc}]{ast_path} } };
     push @$menu, $public;
-    $self->{env}{bindings}{$key} = { program => $frame->{program}, address => $record->{address} };
+    $self->{env}{bindings}{$key} = {
+        program => $frame->{program}, address => $record->{address}, params => \@params,
+    };
 }
 
 package GRUB::Config::Runtime::Environment;
@@ -743,7 +771,7 @@ GRUB::Config::Runtime - partial GRUB-IR interpreter
 Requires Perl 5.38. Pipelines and redirections are rejected during IR
 validation because they are not supported by the upstream GRUB 2.12 grammar.
 This implementation remains incomplete: some case patterns, positional
-expansion, substitution evaluators, and menu header and parameter handling
+expansion, substitution evaluators, and menu header handling
 are not fully implemented. Unsupported operations raise errors rather than
 guessing.
 It must not be used to predict a boot kernel.

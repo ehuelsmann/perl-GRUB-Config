@@ -302,8 +302,10 @@ sub _if {
 sub _loop {
     my ($self, $node, $path) = @_;
     my $status = $self->_slot;
-    $self->_emit('SET_STATUS', $path, 0);
-    $self->_emit('SAVE_STATUS', $path, $status);
+    if ($node->{type} eq 'for') {
+        $self->_emit('SET_STATUS', $path, 0);
+        $self->_emit('SAVE_STATUS', $path, $status);
+    }
     my ($head, $exit, $iterator);
     my $descriptor_index = $self->_constant({});
     my $descriptor = $self->{program}{constants}[$descriptor_index];
@@ -329,15 +331,16 @@ sub _loop {
         $exit = $self->_emit($node->{type} eq 'while' ? 'JUMP_FAILURE' : 'JUMP_SUCCESS', $path, 0);
     }
     $self->_list($node->{body}, "$path.body");
-    $self->_emit('SAVE_STATUS', $path, $status);
+    $self->_emit('SAVE_STATUS', $path, $status) if $node->{type} eq 'for';
     $self->_emit('JUMP', $path, $head);
-    my $finish = $self->_address;
-    $self->_patch($exit, $finish);
+    my $break_finish = $self->_address;
     $self->_emit('RESTORE_STATUS', $path, $status);
+    my $normal_finish = $self->_address;
+    $self->_patch($exit, $node->{type} eq 'for' ? $break_finish : $normal_finish);
     $self->_emit('CLEAR_SLOT', $path, $status);
     $self->_emit('CLEAR_SLOT', $path, $iterator) if defined $iterator;
     $self->_emit('LOOP_LEAVE', $path);
-    $descriptor->{break_address} = $finish;
+    $descriptor->{break_address} = $break_finish;
     $descriptor->{continue_address} = $head;
     $descriptor->{status_slot} = $status;
     $descriptor->{iterator_slot} = $iterator if defined $iterator;

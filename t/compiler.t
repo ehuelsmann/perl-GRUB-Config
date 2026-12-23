@@ -186,15 +186,17 @@ my $count = 0;
     %handlers, condition => sub { ++$count < 3 ? 0 : 1 },
 });
 is($state->{seen}, [qw(condition body condition body condition)], 'while repeats until failure');
-is($status, 7, 'loop condition does not overwrite last body status');
+is($status, 1, 'while returns the terminating condition status');
 ($status, $state) = run_ir(compile_text("while no; do body; done\n"), \%handlers);
-is($status, 0, 'zero-iteration while returns zero');
+is($status, 1, 'zero-iteration while returns the failing condition status');
 $count = 0;
 ($status, $state) = run_ir(compile_text("until condition; do body; done\n"), {
     %handlers, condition => sub { ++$count < 2 ? 1 : 0 },
 });
 is($state->{seen}, [qw(condition body condition)], 'until exits on condition success');
-is($status, 7, 'until preserves last body status');
+is($status, 0, 'until returns the successful terminating condition status');
+($status, $state) = run_ir(compile_text("until yes; do body; done\n"), \%handlers);
+is($status, 0, 'zero-iteration until returns the condition status');
 
 my @values;
 ($status, $state) = run_ir(compile_text("for item in one two; do body; done\n"), {
@@ -244,6 +246,7 @@ my $while_count = 0;
 });
 is($state->{seen}, [qw(condition record condition record condition)],
     'continue reevaluates the condition in a while loop');
+is($status, 1, 'while continue does not mask the terminating condition status');
 my $until_count = 0;
 ($status, $state) = run_ir(compile_text("until condition; do record; break; other; done\n"), {
     %handlers,
@@ -251,6 +254,7 @@ my $until_count = 0;
     record => sub { 0 },
 });
 is($state->{seen}, [qw(condition record)], 'break exits an until loop');
+is($status, 0, 'while and until break returns the break status, not the condition status');
 
 ($status, $state) = run_ir(compile_text(
     "for i in one two; do for j in a b; do record; break 2; done; other; done\n"

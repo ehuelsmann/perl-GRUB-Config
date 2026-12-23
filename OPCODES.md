@@ -39,8 +39,8 @@ The parser changes previously made for this contract are:
   older ASTs without that field rather than guessing.
 * The parser rejects redirections on `menuentry` and `submenu` headers instead
   of discarding them. Such headers remain unsupported.
-* A leading `!` produces a `negation` node. If its operand is a pipeline, the
-  compiler rejects it.
+* `!` is a word, including in command-name and argument positions. The runtime
+  recognizes it as a modifier only after expansion of the command words.
 
 Source locations are currently absent from AST nodes. Compiler errors must
 identify an AST path; source-located diagnostics require a later parser change.
@@ -204,8 +204,9 @@ valid control command succeeds with status zero and falls through.
 
 On transfer, discard contexts for loops inside the target and clear their
 owned slots. Also clear the target's owned slots except its `status_slot` and
-its optional `iterator_slot`, set its saved status to zero, and set current
-status to zero. `break` jumps to `break_address`, whose cleanup restores the
+its optional `iterator_slot`, and set its saved status to the control
+command's status. Normally that status is zero; a `!` modifier can invert it.
+`break` jumps to `break_address`, whose cleanup restores the
 saved status, clears target loop state and executes `LOOP_LEAVE`. `continue`
 jumps to `continue_address`, keeping the target loop context and iterator.
 The cleanup includes temporaries belonging to constructs such as `case` that
@@ -230,7 +231,9 @@ and return continuation. Calls allocate new frames.
 
 `COMMAND` dispatches through a generic host callback and runtime function
 bindings, with interpreter-reserved controls and an explicit source handler
-resolved first. The callback can recognize new commands dynamically, for
+resolved first. If the expanded command name is `!`, the next expanded word
+is the command name and its completion status is inverted as described in
+`RUNTIME.md`. The callback can recognize new commands dynamically, for
 example after simulated `insmod`. An explicit unhandled response permits
 function fallback; a command failure does not. A function binding enters its deferred body with evaluated
 arguments and returns its status. Command-name resolution policy must match the
@@ -255,7 +258,8 @@ they do not manufacture a success status.
 * Lists compile statements in order. Separators must be only `;` or newline.
   Empty lists set status to zero.
 * Commands become `COMMAND` with a copied command record. Blocks inline their
-  lists. Negation compiles its operand followed by `NOT_STATUS`.
+  lists. Legacy manually constructed `negation` nodes compile their operand
+  followed by `NOT_STATUS`; the parser does not produce them for `!`.
 * An `and_or` chain compiles its first operand, then a conditional jump around
   each right operand (`JUMP_FAILURE` for `&&`, `JUMP_SUCCESS` for `||`).
   Evaluate the chain left-to-right; skipped operands leave status unchanged.
@@ -264,10 +268,11 @@ they do not manufacture a success status.
 * `if` clauses compile condition lists and failure jumps to the next clause.
   Successful branches jump to the common end. If no clause matches and there
   is no `else`, set status to zero. Otherwise return the chosen body's status.
-* `while` and `until` use condition lists and forward/backward jumps. Preserve
-  the last body status across condition evaluation using frame-local slots;
-  a loop with no executed body returns zero. Register the loop before evaluating
-  the condition and release its slots and runtime context at normal exit.
+* `while` and `until` use condition lists and forward/backward jumps. Normal
+  exit preserves the terminating condition's status, even with no iterations.
+  A `break` exits separately with the control command's status. Register the
+  loop before evaluating the condition and release its slots and runtime
+  context at either exit.
 * `for` uses `ITER_INIT`, `ITER_NEXT`, the body, and a backward jump. Preserve
   the last body status, initially zero. `explicit_in => 1` selects explicit
   iteration over `words` (which can be empty); `explicit_in => 0` selects

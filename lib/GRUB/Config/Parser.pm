@@ -212,10 +212,7 @@ sub _lex {
             ';' => 'SEMI',
             '{' => 'LBRACE',
             '}' => 'RBRACE',
-            '(' => 'LPAREN',
-            ')' => 'RPAREN',
             '|' => 'PIPE',
-            '!' => 'BANG',
         );
         if ($char eq '>' || $char eq '<') {
             my $operator = $char;
@@ -224,8 +221,7 @@ sub _lex {
             $emit->('REDIRECT', $operator, $token_line, $token_column);
             next;
         }
-        if (exists $single{$char}
-            && !($char eq '(' && $remaining =~ /\A\([^()\s]+\)\//)) {
+        if (exists $single{$char}) {
             $advance->();
             $emit->($single{$char}, $char, $token_line, $token_column);
             next;
@@ -341,12 +337,8 @@ sub _lex {
                 next;
             }
 
-            if ($char eq '(' && substr($source, $i) =~ /\A(\([^()\s]+\))\//) {
-                $advance->() for 1 .. length $1;
-                next;
-            }
             last if !$brace_depth
-                && ($char =~ /[ \t\r\n;{}()|&<>]/);
+                && ($char =~ /[ \t\r\n;{}|&<>]/);
             $advance->();
         }
 
@@ -483,10 +475,6 @@ sub _parse_and_or {
 
 sub _parse_pipeline {
     my ($self) = @_;
-    if ($self->_is('BANG')) {
-        $self->_take;
-        return { type => 'negation', statement => $self->_parse_pipeline };
-    }
     my @commands = ($self->_parse_statement);
 
     while ($self->_is('PIPE')) {
@@ -527,15 +515,29 @@ sub _parse_statement {
     if ($self->_is('LBRACE')) {
         return $self->_parse_block;
     }
-    if ($self->_is('BANG')) {
-        $self->_take;
-        return {
-            type      => 'negation',
-            statement => $self->_parse_statement,
-        };
-    }
-
     return $self->_parse_command;
+}
+
+sub _case_close {
+    my ($token) = @_;
+    my $raw = $token->{text};
+    my %expansions = map {
+        $_->{start} => ($_->{type} eq 'arithmetic_expression' ? $_->{length} + 5 : $_->{length})
+    } @{ $token->{expansions} || [] };
+    my $quote = '';
+    for (my $i = 0; $i < length $raw; ++$i) {
+        my $c = substr($raw, $i, 1);
+        if ($quote eq "'") {
+            $quote = '' if $c eq "'";
+            next;
+        }
+        if ($c eq '\\') { ++$i; next }
+        if (exists $expansions{$i}) { $i += $expansions{$i} - 1; next }
+        if ($c eq "'" && !$quote) { $quote = "'"; next }
+        if ($c eq '"') { $quote = $quote eq '"' ? '' : '"'; next }
+        return $i if !$quote && $c eq ')';
+    }
+    return;
 }
 
 sub _parse_case {
@@ -550,13 +552,34 @@ sub _parse_case {
         $self->_take while $self->_is('NL') || $self->_is('SEMI');
         last if $self->_keyword('esac');
         my @pattern;
-        while (!$self->_is('RPAREN')) {
+        while (1) {
             my $token = $self->_token;
             die "Expected a case pattern at line $token->{line}, column $token->{column}\n"
                 if $token->{type} eq 'EOF' || $token->{type} eq 'CASE_END';
+            my $close = $token->{type} eq 'WORD' ? _case_close($token) : undef;
+            if (defined $close) {
+                $self->_take;
+                my $before = substr($token->{text}, 0, $close);
+                my $after = substr($token->{text}, $close + 1);
+                push @pattern, $before if length $before;
+                if (length $after) {
+                    my $tokens = GRUB::Config::Parser::_lex($after);
+                    pop @$tokens;
+                    for my $item (@$tokens) {
+                        $item->{column} += $token->{column} + $close
+                            if $item->{line} == 1;
+                        $item->{line} += $token->{line} - 1;
+                    }
+                    splice $self->{tokens}->@*, $self->{pos}, 0, @$tokens;
+                }
+                last;
+            }
             push @pattern, $self->_take->{text};
         }
-        $self->_expect('RPAREN');
+        if (@pattern && $pattern[0] =~ s/^\(//) {
+            shift @pattern if $pattern[0] eq '';
+            unshift @pattern, '(';
+        }
         my $body = $self->_parse_list({ 'type:CASE_END' => 1, esac => 1 });
         my $terminator = $self->_take->{text} if $self->_is('CASE_END');
         push @arms, {
@@ -904,12 +927,12 @@ C<explicit_in> is 1 for an explicit C<in> clause (including an empty list) and
 
 =item * C<{ type =E<gt> "function", name =E<gt> RAW_WORD, body =E<gt> LIST }>
 
-=item * C<{ type =E<gt> "negation", statement =E<gt> STATEMENT }>
-
 =back
 
 The AST is syntactic, not an execution plan. In particular, words are not
 unquoted or expanded, and control operators are represented but not evaluated.
+An exclamation mark is a word; its command-modifier meaning is resolved after
+expansion by the runtime.
 Parse errors are reported by C<die> with a line and column.
 
 =head1 CAVEATS

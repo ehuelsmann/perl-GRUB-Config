@@ -27,6 +27,31 @@ is($result->{status}, 0, 'returns command status');
 is($result->{state}{variables}{'?'}, '0', 'keeps special status variable current');
 
 @seen = ();
+my $condition_runtime = GRUB::Config::Runtime->new(
+    dispatch_command => sub ($env, $request, $context) {
+        push @seen, [$request->{name}, $request->{argv}];
+        return { status => $request->{name} eq 'no' ? 7 : 1 };
+    },
+);
+my $condition_result = $condition_runtime->run(compile_text('no; while check "$?"; do body; done' . "\n"));
+is(\@seen, [['no', []], ['check', ['7']]], 'first while condition sees the preceding command status');
+is($condition_result->{status}, 1, 'zero-iteration while retains its condition status');
+
+@seen = ();
+$runtime->run(compile_text("record (hd0) foo(bar) !\n"));
+is(\@seen, [['record', ['(hd0)', 'foo(bar)', '!']]], 'passes parentheses and ! as command arguments');
+is($runtime->run(compile_text("! yes\n"))->{status}, 1, 'negates successful command status');
+is($runtime->run(compile_text("! no\n"))->{status}, 0, 'negates test-failure status');
+is($runtime->run(compile_text(q{"!" yes} . "\n"))->{status}, 1, 'recognizes quoted modifier');
+my $dynamic_bang = GRUB::Config::Runtime->new(
+    variables => { modifier => '!' },
+    dispatch_command => sub { return { status => 7 } },
+);
+is($dynamic_bang->run(compile_text("\$modifier example\n"))->{status}, 0,
+    'recognizes an expanded modifier and converts other error statuses to success');
+is($runtime->run(compile_text("!\n"))->{status}, 18, 'missing modified command returns bad-argument status');
+
+@seen = ();
 my $loop = compile_text("for item in one two; do record \$item; break; done\n");
 $runtime->run($loop);
 is(\@seen, [['record', ['one']]], 'runs loop control without executing input as Perl');
@@ -61,6 +86,23 @@ $source{child} = "break\n";
 @seen = ();
 $source_runtime->run(compile_text("for item in one two; do source child; record bad; done\nrecord end\n"));
 is(\@seen, [['record', ['end']]], 'source loop control unwinds into the parent');
+$source{child} = "setvar loaded yes\n";
+is($source_runtime->run(compile_text("! source child\n"))->{status}, 0,
+    'negation runs after a sourced child completes');
+$source{child} = "break\n";
+is($source_runtime->run(compile_text("for item in one; do ! source child; done\n"))->{status}, 1,
+    'negation survives a source-to-parent loop transfer');
+is($runtime->run(compile_text("for item in one; do ! break; done\n"))->{status}, 1,
+    'negated loop control transfers with its inverted status');
+is($runtime->run(compile_text("for item in one; do ! continue; done\n"))->{status}, 1,
+    'negated continue preserves its status at for-loop exhaustion');
+@seen = ();
+is($runtime->run(compile_text('for item in one; do ! break 0; record "$?"; done' . "\n"))->{status}, 0,
+    'negated invalid break falls through');
+is(\@seen, [['record', ['0']]], 'negated bad-argument status is visible to the next command');
+@seen = ();
+$runtime->run(compile_text('for item in one; do ! break 00; record after; done' . "\n"));
+is(\@seen, [['record', ['after']]], 'a zero-padded zero count does not transfer control');
 
 my $legacy_pipeline = compile_text("record before\nrecord after\n");
 push $legacy_pipeline->{constants}->@*, { stages => [{ address => 3 }, { address => 4 }] };
@@ -142,6 +184,44 @@ is(\@offers, [[1, 'Advanced', []], [1, 'Debian', ['menu-1']]],
 is($menu_runtime->run(compile_text("record later\n"))->{selected_key}, undef,
     'a later configuration run does not report a previous selection');
 
+my @menu_params;
+my $param_menu = GRUB::Config::Runtime->new(
+    variables => { default => 'advanced>debian', version => 'old' },
+    dispatch_command => sub ($env, $request, $context) {
+        if ($request->{name} eq 'change') {
+            $env->set_var('version', 'new');
+        } else {
+            push @menu_params, [$request->{name}, $request->{argv}];
+        }
+        return { status => 0 };
+    },
+    source_command => sub ($env, $argv, $context) {
+        return { action => { type => 'execute_child', child => GRUB::Config::Runtime->new_child(
+            parent => $context->interpreter, opcodes => compile_text('record "$1" "$2" "$#"' . "\n"),
+        ) } };
+    },
+    select_menu => sub ($items, $selected, $context) {
+        die 'unresolved menu' if !$selected;
+        return { type => 'item', key => $selected->{key} };
+    },
+);
+$param_menu->run(compile_text(<<'GRUB'));
+submenu Advanced --id advanced outer {
+  record "$1" "$2" "$#"
+  menuentry Debian --class linux "$version" --id debian "two words" --custom -- --id {
+    record "$1" "$2" "$3" "$4" "$5" "$#"
+    source child
+  }
+  change
+}
+GRUB
+$param_menu->boot_menu;
+is(\@menu_params, [
+    ['record', ['Advanced', 'outer', '2']],
+    ['record', ['Debian', 'old', 'two words', '--custom', '--id', '5']],
+    ['record', ['Debian', 'old', '5']],
+], 'menu and source frames receive registration-time non-option arguments');
+
 my $choice_calls = 0;
 my $choice = GRUB::Config::Runtime->new(
     variables => { default => 'stale' },
@@ -215,6 +295,8 @@ $function_runtime = GRUB::Config::Runtime->new(
 @seen = ();
 $function_runtime->run(compile_text("source child\nchildfunc\n"));
 is(\@seen, [['record', ['defined']]], 'sourced function retains its owning program');
+is($function_runtime->run(compile_text("function childfunc { no; }\n! childfunc\n"))->{status}, 1,
+    'negation waits for function completion');
 
 @seen = ();
 $function_runtime->run(compile_text(<<'GRUB'));

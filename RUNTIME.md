@@ -27,8 +27,10 @@ GRUB 2.12-compatible boot predictor. It has not been validated against Debian
   control, state snapshots, and basic menu registration and selection.
   `boot_menu` resolves unique indexes, IDs, and titles, including `>`-separated
   submenu paths. Missing or ambiguous candidates are offered as unresolved;
-  no GRUB fallback policy is assumed. Menu headers support only titles,
-  `--id`, and `--class`; menu positional parameters are not implemented.
+  no GRUB fallback policy is assumed. Menu headers support titles, positional
+  arguments, `--id`, and `--class`; other recognized menu options remain
+  unsupported. Menu bodies receive the expanded non-option arguments, including
+  the title, as positional parameters. Sourced children inherit them.
 * Selector replacement input is supported. Script replacement input requires an
   explicit `compile_input => sub ($source) { ... }` callback returning a
   complete GRUB-IR program. It is not enabled by default.
@@ -37,7 +39,8 @@ GRUB 2.12-compatible boot predictor. It has not been validated against Debian
   arithmetic and command substitutions fail explicitly. The current quote and
   variable rules are not verified against the target GRUB. Case patterns
   support literals, `*`, and `?`; character classes and variable expansions
-  in patterns fail explicitly.
+  in patterns fail explicitly. Menu bodies support `$#` and numbered
+  positional parameters, but not `$@` or `$*`.
 * Pipeline opcode 15 and redirection operands are rejected during IR
   validation, even in unreachable instructions. The compiler rejects the
   corresponding AST constructs. Upstream GRUB 2.12 declares `|`, `<`, and
@@ -272,6 +275,15 @@ interpreter loop control or source semantics. Any further target-specific comman
 such as assignment commands, must be explicitly implemented, not silently
 inferred for unknown names.
 
+An expanded first command word equal to `!` consumes the next expanded word
+as the command name. On command completion, success becomes status 1 and any
+nonzero GRUB status becomes zero; a missing command returns bad-argument status
+18. This also applies when a function or source child completes and to
+interpreter loop controls. A `boot` action terminates emulation rather than
+returning a status to invert. Callback exceptions and unsupported operations
+remain interpreter errors, not GRUB statuses. No diagnostic channel for GRUB
+errors is implemented.
+
 The environment handle offers `get_var`, `has_var`, `set_var`, `unset_var`,
 `get_persistent`, `set_persistent`, and `unset_persistent`. The context offers
 `write_output`, `record_observation`, and access to the current interpreter.
@@ -370,8 +382,10 @@ Stable runtime keys distinguish duplicate titles and GRUB IDs. Registration
 order determines indexes. Unknown header options affecting behavior are errors,
 not ignored. Selecting a submenu enters its deferred body in a child menu
 context; only then are its items registered. Retain the context for navigating
-back without executing its body twice. The selected entry's positional
-arguments and special selection variables must follow the chosen GRUB profile.
+back without executing its body twice. The runtime captures expanded non-option
+header words, including the title, for each entry's positional parameters at
+registration. Support for other selection variables and menu options remains
+incomplete.
 
 ## Default resolution and selection callback
 

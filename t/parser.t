@@ -52,6 +52,12 @@ my $ordinary = GRUB::Config::Parser->parse("echo break continue\n");
 is($ordinary->{body}{items}[0]{statement}{type}, 'command',
     'loop-control words in argument position remain ordinary arguments');
 
+my $word_punctuation = GRUB::Config::Parser->parse("echo (hd0) foo(bar) !\n! yes\n");
+is($word_punctuation->{body}{items}[0]{statement}{arguments}, ['(hd0)', 'foo(bar)', '!'],
+    'parentheses and exclamation marks are ordinary command words');
+is($word_punctuation->{body}{items}[1]{statement}{words}, ['!', 'yes'],
+    'leading exclamation mark remains a command word');
+
 my $case = GRUB::Config::Parser->parse(<<'GRUB');
 case $feature in
     on|yes) set enabled=1 ;;
@@ -64,6 +70,14 @@ is($case_node->{value}, '$feature', 'retains case selector');
 is($case_node->{arms}[0]{patterns}, [qw(on | yes)], 'retains case alternatives and patterns');
 is($case_node->{arms}[0]{terminator}, ';;', 'retains case-arm terminator');
 is($case_node->{arms}[1]{terminator}, ';;&', 'supports alternate case-arm terminator');
+my $compact_case = GRUB::Config::Parser->parse("case x in (x|y)echo (hd0);; esac\n");
+is($compact_case->{body}{items}[0]{statement}{arms}[0]{patterns}, ['(', 'x', '|', 'y'],
+    'case extension keeps compact alternative delimiters');
+is($compact_case->{body}{items}[0]{statement}{arms}[0]{body}{items}[0]{statement}{arguments},
+    ['(hd0)'], 'case extension permits a body adjacent to the closing delimiter');
+my $quoted_pattern = GRUB::Config::Parser->parse(qq{case x in 'a)b') echo ok;; esac\n});
+is($quoted_pattern->{body}{items}[0]{statement}{arms}[0]{patterns}, [q{'a)b'}],
+    'case delimiter scanner ignores quoted parentheses');
 
 my $redirect = GRUB::Config::Parser->parse("echo first > /tmp/result second >> /tmp/log\n");
 is(
