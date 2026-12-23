@@ -13,6 +13,19 @@ boot state is modified. A separate integration layer supplies simulated devices,
 files, environment-block contents, command behavior, and boot observations.
 The interpreter alone does not claim to predict a kernel.
 
+`bin/grub-next-boot` provides a read-only, conditional Debian-style assessment:
+it reads installed `grub.cfg` and `grubenv`, evaluates a supported command subset,
+and reports the selected kernel/initrd arguments. Run it with
+`perl bin/grub-next-boot --json`. It compares the candidate's Debian kernel
+filename release against `uname`, not image contents. Unknown commands or
+selection stop with exit 2; same/different releases exit 0/1. The loaded initrd
+is unknown: the conventional `/boot/initrd.img-$(uname -r)` file is not evidence
+of what was loaded, particularly after regeneration. Module/visual behavior is
+simulated and the script is not verified against Debian 13 boot firmware.
+Source and file-test paths under `/boot/grub` are mapped to the configuration
+directory; other filesystem paths are rejected. No generator scripts, GRUB
+commands, boot operations, or persistent writes are executed.
+
 This document defines the intended runtime under the restricted opcode
 contract in `OPCODES.md`. The current implementation is partial; the status
 below describes its actual boundary.
