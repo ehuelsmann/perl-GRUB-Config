@@ -141,6 +141,16 @@ The raw spelling is authoritative for quoting and expansions; some word
 positions, including loop words and case patterns, are
 currently represented only as raw text.
 
+Filesystem wildcard expansion requires no new opcode or IR version. Preserved
+raw spelling lets the runtime distinguish active `*`/`?` from quoted, escaped,
+and translated literals after variable expansion. The optional `glob_expand`
+callback receives a complete protected pattern and returns an ordered list of
+complete replacement arguments. Empty results (or an absent callback) retain
+the original expanded word; successful results are not re-expanded. Callback
+failures and invalid results are explicit runtime errors. The compiler performs
+no matching or filesystem I/O. See `RUNTIME.md` for protection encoding,
+single-value constraints, and the host's GRUB matching responsibilities.
+
 A command record has one name word and one ordered operand stream:
 
 ```perl
@@ -356,6 +366,15 @@ the next unit. The runtime simply follows the emitted addresses.
 Compilation is pure: no command execution, expansion, file loading, or host I/O.
 Unknown node types, inconsistent command views, malformed operators, or missing
 required AST information produce errors with AST paths.
+
+Parsing and compilation process a whole input before any of its units execute.
+A syntax error in a later unit therefore prevents execution of earlier units
+in that input, unlike GRUB's incremental parse/execute loading. This is an
+accepted timing difference: the emulator does not serve as a GRUB syntax
+validator or reproduce loader-specific syntax-error recovery. Errors are still
+reported explicitly. Unit boundaries and unit-entry function registration
+complete original item 10 within this scope; incremental error timing is not
+planned work.
 
 Before returning a program, the compiler checks opcode arity, operand types,
 constant/slot/address bounds, and terminal instructions for deferred bodies.

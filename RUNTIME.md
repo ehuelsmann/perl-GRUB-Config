@@ -43,6 +43,10 @@ GRUB 2.12-compatible boot predictor. It has not been validated against Debian
   support literals, `*`, and `?`; character classes and variable expansions
   in patterns fail explicitly. Menu bodies support `$#` and numbered
   positional parameters, but not `$@` or `$*`.
+* Wildcard expansion (original item 7) is implemented through the optional
+  `glob_expand` callback. Quoting protection, argument replacement, and literal
+  no-match fallback are runtime responsibilities; the host supplies GRUB-compatible
+  device/filesystem matching. No real filesystem is accessed implicitly.
 * Pipeline opcode 15 and redirection operands are rejected during IR
   validation, even in unreachable instructions. The compiler rejects the
   corresponding AST constructs. Upstream GRUB 2.12 declares `|`, `<`, and
@@ -63,6 +67,15 @@ metadata but otherwise executes the resulting instructions normally. Parsing
 and compilation still happen for the whole input before execution, so parse
 errors do not occur incrementally.
 
+This timing difference is an accepted boundary, not outstanding implementation
+work. For example, if a later unit has a syntax error, earlier units in that
+input have not executed here; GRUB may already have executed them. The emulator
+is not intended to validate configuration syntax against GRUB or reproduce its
+loader-specific syntax-error recovery. Parser/compiler errors remain explicit,
+and previously executed inputs retain their state. Parse-unit preservation and
+function-registration timing (original item 10) require no further work for this
+implementation.
+
 The remaining sections describe the intended design, including features not yet
 implemented. Use `$runtime->snapshot` to inspect copied environment state after
 an error. Neither the interpreter nor its current menu resolution should be used
@@ -78,6 +91,7 @@ my $runtime = GRUB::Config::Runtime->new(
     translations => { 'Advanced options' => 'Advanced settings' },
     dispatch_command => \&dispatch_command,
     source_command   => \&handle_source,
+    glob_expand      => \&glob_expand,
     select_menu => \&select_menu,
     limits      => {
         instructions => 100_000,
@@ -245,8 +259,58 @@ GRUB version supports it. The implementation must document its supported
 language profile and verify its rules against that target.
 
 Case matching uses a dedicated pattern matcher on expanded, quote-aware
-patterns, not direct interpolation into Perl regexes. Optional filesystem
-globbing likewise requires an explicit simulated-filesystem capability.
+patterns, not direct interpolation into Perl regexes. Case patterns do not
+invoke filesystem wildcard expansion; case selectors do.
+
+### Wildcard expansion callback
+
+```perl
+sub glob_expand ($env, $pattern, $context) {
+    # Query the integration's simulated GRUB devices/filesystem.
+    return @complete_matching_paths;
+}
+```
+
+The optional constructor callback is invoked in **list context**, once for each
+expanded word containing an active `*` or `?`. It receives the shared environment,
+the complete pattern, and a runtime context supporting `interpreter` and
+`record_observation`, with the current instruction location. Source children
+inherit the same callback. Command names, arguments, explicit loop words,
+menu headers, and case selectors use this expansion path. Positions requiring
+one value reject zero or multiple expanded values.
+
+The pattern has already undergone variable expansion and quote removal.
+Literal backslashes are encoded as `\\`; quoted, escaped, and translated
+`*` and `?` are encoded as `\*` and `\?`. Unquoted variable values can introduce
+active wildcards, but a backslash before `*` or `?` in an unquoted variable
+protects that wildcard while retaining the literal backslash, as in GRUB.
+The callback must honor this protection, including words
+mixing literal and active wildcards. Fully protected words do not invoke it.
+Whitespace-producing unquoted variables and `$@`/`$*` remain unsupported
+(item 8); wildcard support does not add field splitting.
+
+Return zero or more **complete replacement arguments**, each a defined
+non-reference string. They are inserted in callback order without splitting,
+sorting, deduplication, or further expansion; empty strings are valid matches.
+An empty list means no match: retain the original expanded word, without the
+pattern's protection escapes. An absent callback has the same literal behavior.
+Returning `undef` or an array reference is invalid, not a no-match response.
+Exceptions abort with a location-bearing callback error preserving the cause.
+
+This fallback agrees with the standard upstream GRUB 2.12 wildcard translator.
+Matching policy belongs to the callback: that translator only considers patterns
+beginning with `/`, `(`, or `*`, and supports `*` and `?`, not character classes
+or brace expansion. For example, `/boot/vmlinuz-*` can expand, but `vmlinuz-*`
+must return no matches under that policy. The runtime passes either pattern
+to the callback rather than assuming host-shell semantics. Device and path
+components are matched separately; bare leading `*` device matching excludes
+partitions, whereas leading `(` can include them. File matching excludes `.`
+and `..`, not all dotfiles, and results follow device/filesystem enumeration
+order rather than a mandatory sort. An integration claiming upstream
+compatibility must implement these rules using its virtual device/filesystem
+model. See upstream `grub-core/commands/wildcard.c` and
+`grub-core/script/execute.c` at commit
+`5ca9db22e8ed0dbebb2aec53722972de0680a463`.
 
 ## Generic command dispatch
 

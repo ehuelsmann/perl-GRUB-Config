@@ -11,7 +11,7 @@ our $VERSION = '0.01';
 sub new {
     my ($class, %args) = @_;
     die "dispatch_command callback is required\n" if ref($args{dispatch_command}) ne 'CODE';
-    for my $name (qw(source_command select_menu compile_input)) {
+    for my $name (qw(source_command select_menu compile_input glob_expand)) {
         die "$name must be a callback\n" if defined($args{$name}) && ref($args{$name}) ne 'CODE';
     }
     my $variables = _initial_map($args{variables}, 'variables');
@@ -36,6 +36,7 @@ sub new {
     }, 'GRUB::Config::Runtime::Environment';
     return bless {
         env => $env, dispatch => $args{dispatch_command}, source => $args{source_command},
+        glob_expand => $args{glob_expand},
         select => $args{select_menu}, compile_input => $args{compile_input}, limits => \%limits, running => 0,
     }, $class;
 }
@@ -73,6 +74,7 @@ sub new_child {
     my $program = _program($args{opcodes});
     return bless {
         env => $parent->{env}, dispatch => $parent->{dispatch}, source => $parent->{source},
+        glob_expand => $parent->{glob_expand},
         select => $parent->{select}, compile_input => $parent->{compile_input},
         limits => $parent->{limits}, parent => $parent,
         program => $program, scheduled => 0, running => 0,
@@ -776,18 +778,29 @@ sub _translate {
 sub _expand {
     my ($self, $raw, $frame) = @_;
     my ($quote, $word, $present) = ('', '', 0);
+    my ($pattern, $wildcard) = ('', 0);
+    my $append = sub ($text, $literal, $variable = 0) {
+        $word .= $text;
+        my $active = $text;
+        $active =~ s/\\[*?]//g if $variable;
+        $wildcard = 1 if !$literal && $active =~ /[*?]/;
+        $text =~ s/\\/\\\\/g;
+        if ($literal) { $text =~ s/([*?])/\\$1/g }
+        elsif ($variable) { $text =~ s/(\\\\)([*?])/$1\\$2/g }
+        $pattern .= $text;
+    };
     my %translations = map { $_->{start} => $_ } GRUB::Config::Translation::messages_in_word($raw);
     for (my $i = 0; $i < length($raw); ++$i) {
         my $c = substr($raw, $i, 1);
         if (my $segment = $translations{$i}) {
             _fail('expansion', 'unterminated translated string', $frame) if $segment->{unterminated};
-            $word .= $self->_translate($segment->{message}, $frame);
+            $append->($self->_translate($segment->{message}, $frame), 1);
             $present = 1;
             $i += $segment->{length} - 1;
             next;
         }
         if ($quote eq "'") {
-            if ($c eq "'") { $quote = '' } else { $word .= $c }
+            if ($c eq "'") { $quote = '' } else { $append->($c, 1) }
             $present = 1;
             next;
         }
@@ -796,8 +809,8 @@ sub _expand {
         if ($c eq '\\') {
             _fail('expansion', 'trailing escape', $frame) if ++$i >= length($raw);
             my $next = substr($raw, $i, 1);
-            $word .= '\\' if $quote eq '"' && $next !~ /[\\\$"\n]/;
-            $word .= $next if $next ne "\n";
+            $append->('\\', 1) if $quote eq '"' && $next !~ /[\\\$"\n]/;
+            $append->($next, 1) if $next ne "\n";
             $present = 1 if $next ne "\n";
             next;
         }
@@ -808,7 +821,7 @@ sub _expand {
             my ($name, $length);
             if ($tail =~ /^\{([^}]+)\}/) { ($name, $length) = ($1, length($1) + 2) }
             elsif ($tail =~ /^([A-Za-z_][A-Za-z_0-9]*|[0-9]+|[?#*@])/) { ($name, $length) = ($1, length($1)) }
-            else { $word .= '$'; $present = 1; next }
+            else { $append->('$', 1); $present = 1; next }
             $i += $length;
             _fail('unsupported', 'positional list expansion is not implemented', $frame) if $name eq '@' || $name eq '*';
             _fail('unsupported', 'the zero positional parameter is not implemented', $frame) if $name eq '0';
@@ -818,15 +831,30 @@ sub _expand {
                 : ($self->{env}{variables}{$name} // '');
             _fail('unsupported', 'unquoted variable splitting is not implemented', $frame)
                 if !$quote && $value =~ /\s/;
-            $word .= $value;
+            $append->($value, !!$quote, 1);
             $present = 1 if $quote || length $value;
             next;
         }
-        $word .= $c;
+        $append->($c, !!$quote);
         $present = 1;
     }
     _fail('expansion', 'unterminated quote', $frame) if $quote;
-    return $present ? ($word) : ();
+    return () if !$present;
+    return ($word) if !$wildcard || !$self->{glob_expand};
+    my $context = bless {
+        runtime => $self, phase => 'expand',
+        location => { pc => $frame->{last_pc},
+            ast_path => $frame->{program}{source_map}[$frame->{last_pc}]{ast_path} },
+    }, 'GRUB::Config::Runtime::Context';
+    my @matches;
+    my $ok = eval { @matches = $self->{glob_expand}->($self->{env}, $pattern, $context); 1 };
+    if (!$ok) {
+        my $error = $@;
+        _fail('callback', "glob_expand callback failed: $error", $frame, $error);
+    }
+    _fail('callback', 'glob_expand must return a list of defined non-reference strings', $frame)
+        if grep { !defined($_) || ref($_) } @matches;
+    return @matches ? (map { "$_" } @matches) : ($word);
 }
 
 sub _register_menu {
@@ -936,6 +964,10 @@ validation because they are not supported by the upstream GRUB 2.12 grammar.
 An optional C<translations> hash supplies translations for C<$"..."> words;
 source handlers can update it through the shared environment's
 C<set_translation> method. See C<RUNTIME.md> for interpolation and API details.
+An optional C<glob_expand> callback receives an escaped, quote-aware pattern
+and returns complete replacement arguments in list context. An empty list or
+an absent callback retains the original expanded word. Source children inherit
+the callback; no host filesystem is accessed by the runtime.
 This implementation remains incomplete: some case patterns, positional
 expansion, substitution evaluators, and menu header handling
 are not fully implemented. Unsupported operations raise errors rather than
