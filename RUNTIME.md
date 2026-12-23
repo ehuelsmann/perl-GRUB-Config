@@ -3,7 +3,7 @@
 ## Purpose and boundary
 
 Implement `GRUB::Config::Runtime` in Perl 5.38 or newer, consuming GRUB-IR
-version 4 as defined in `OPCODES.md`. The runtime executes instructions,
+version 5 as defined in `OPCODES.md`. The runtime executes instructions,
 maintains environment and menu state, expands words, and delegates commands and
 menu interaction to explicitly supplied callbacks.
 
@@ -33,6 +33,8 @@ GRUB 2.12-compatible boot predictor. It has not been validated against Debian
   arguments, `--id`, and `--class`; other recognized menu options remain
   unsupported. Menu bodies receive the expanded non-option arguments, including
   the title, as positional parameters. Sourced children inherit them.
+  General command block arguments can be retained or scheduled by handlers with
+  explicit continuations; ordinary functions receive the block's source string.
 * Selector replacement input is supported. Script replacement input requires an
   explicit `compile_input => sub ($source) { ... }` callback returning a
   complete GRUB-IR program. It is not enabled by default.
@@ -207,7 +209,7 @@ preservation, deferred registration, and frame-local slots. `HALT` finishes a co
 and transient resources. Function/menu bindings retain owning programs as long
 as their bodies remain callable.
 
-`LOOP_ENTER`, `LOOP_LEAVE`, and `LOOP_CONTROL` follow the version 4 contract.
+`LOOP_ENTER`, `LOOP_LEAVE`, and `LOOP_CONTROL` follow the version 5 contract.
 Transfers clear exited temporary state and unwind sourced-script frames when
 necessary. They never cross a function loop scope. Dynamic or
 quoted commands resolving to `break` or `continue` use the same mechanism.
@@ -476,6 +478,9 @@ Callbacks return a validated tagged response:
 { action => {
     type => 'execute_child', child => CHILD_INTERPRETER,
 } }
+{ action => {
+    type => 'execute_block', block => BLOCK_CAPABILITY, resume => RESUME_CALLBACK,
+} }
 { status => NONNEGATIVE_INTEGER, action => {
     type => 'boot', observation => BOOT_RECORD,
 } }
@@ -488,6 +493,47 @@ and has not already been scheduled. No preliminary status is returned for this
 action. `boot` terminates the
 emulation with a boot observation, without booting anything. It is distinct
 from recording a `linux` command: loading a kernel need not terminate a body.
+
+### Command block arguments
+
+The parser accepts one trailing block on a command. Its exact source, including
+braces, is appended as the last literal argument without expansion. It also
+compiles a deferred body. Generic dispatch receives an opaque capability as
+`$request->{block}` and `$context->block`; the separate source handler can use
+`$context->block`. Without a block the method returns `undef`. Function
+fallback and ordinary reserved commands receive only the source string.
+Literal `menuentry` and `submenu` retain their existing specialized handling.
+
+The handler may ignore or retain the capability, or request execution:
+
+```perl
+return { action => {
+    type => 'execute_block',
+    block => $request->{block},
+    resume => sub ($environment, $result, $context) {
+        return { status => $result->{status} };
+    },
+} };
+```
+
+The runtime suspends the command and runs the body before invoking `resume`.
+The result is `{ status => NONNEGATIVE_INTEGER }`; the continuation returns the
+same response shapes as a handler except `unhandled`. It may schedule the same
+or another block again, return a final status, schedule a source child, or
+request boot. A handler can retain the capability and schedule it from a later
+callback or run in the same environment. Capabilities are opaque and
+environment-bound: forged handles or handles from another environment cause a
+callback error. They retain their validated program while referenced and cannot
+be serialized into IR.
+
+Execution uses the scheduling frame's current positional, menu, and loop scopes,
+shared environment and run-wide limits, with fresh instruction slots. It does not
+reparse the source or capture a previous caller's scope. An instruction or frame
+limit error, invalid response, or continuation exception aborts explicitly.
+`return` propagates through compiler-emitted checks after the continuation;
+loop transfers crossing blocks resume intervening handlers before reaching the
+target loop. Boot terminates without resuming suspended handlers. Command
+negation applies to the handler's final status, not each block invocation.
 
 Invalid callback results and callback exceptions abort with location-bearing
 errors. A handler's reported command failure remains an ordinary nonzero
@@ -530,7 +576,7 @@ is shared. Only the child's execution frame is removed; shared registrations
 retain their owning program. Resume the parent with the child's status.
 
 A loop transfer from a source child may unwind back into the parent using the
-version 4 loop context; it must not resume the suspended source command after
+version 5 loop context; it must not resume the suspended source command after
 that transfer. Exceptions unwind frames without rolling back already-applied
 shared state. Missing source capability is an explicit
 unsupported-operation error, not generic-dispatch fallback. A source handler
@@ -637,7 +683,7 @@ particular, verify word semantics, menu fallback, header parsing, persistent
 state behavior, and command precedence rather than relying solely on the
 compiler's control-flow runner.
 
-Opcode 15 remains reserved for compatibility with the version 3 numbering.
+Opcode 15 remains reserved and is rejected.
 Menu selection is orchestration after configuration execution, while variables,
 callbacks and virtual capabilities are interpreter state, not constants in
 compiled programs.

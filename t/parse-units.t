@@ -130,10 +130,10 @@ for my $invalid ([], [{ start => 0, end => 999 }], [{ start => 1, end => 2 }]) {
         'runtime rejects malformed unit metadata');
 }
 my $old_ir = compile_text("record one\n");
-$old_ir->{version} = 3;
-like('' . dies { $runtime->run($old_ir) }, qr/invalid_ir.*header/, 'version 3 IR is rejected');
-delete $old_ir->{parse_units};
 $old_ir->{version} = 4;
+like('' . dies { $runtime->run($old_ir) }, qr/invalid_ir.*header/, 'version 4 IR is rejected');
+delete $old_ir->{parse_units};
+$old_ir->{version} = 5;
 like('' . dies { $runtime->run($old_ir) }, qr/invalid_ir.*header/, 'unit metadata is required');
 
 done_testing;

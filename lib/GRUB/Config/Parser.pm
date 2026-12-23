@@ -12,6 +12,7 @@ sub parse {
     my $parser = bless {
         tokens => $tokens,
         pos    => 0,
+        source => $source,
     }, 'GRUB::Config::Parser::_Parser';
 
     my $body = $parser->_parse_list({});
@@ -49,6 +50,7 @@ sub _lex {
             text   => $text,
             line   => $token_line,
             column => $token_column,
+            offset => $i - length($text),
         };
     };
     my $emit_redirection = sub {
@@ -771,6 +773,14 @@ sub _parse_command {
         };
     }
 
+    my $block;
+    if ($self->_is('LBRACE')) {
+        my $start = $self->_token->{offset};
+        my $parsed = $self->_parse_block;
+        my $end = $self->{tokens}[$self->{pos} - 1]{offset} + 1;
+        $block = { source => substr($self->{source}, $start, $end - $start), body => $parsed->{body} };
+    }
+
     return {
         type               => ($name eq 'break' || $name eq 'continue') ? $name : 'command',
         name               => $name,
@@ -780,6 +790,7 @@ sub _parse_command {
         words              => \@words,
         word_nodes         => \@word_nodes,
         redirections       => \@redirections,
+        (defined($block) ? (block => $block) : ()),
     };
 }
 
@@ -937,6 +948,12 @@ and redirection targets, retain raw word strings rather than word nodes.
 =item * C<{ type =E<gt> "block", body =E<gt> LIST }>
 
 A standalone brace-delimited block.
+
+=item * Command C<block> argument
+
+A command may include C<block =E<gt> { source =E<gt> STRING, body =E<gt> LIST }>.
+The source includes the original braces and the body is a parsed list. It is
+an argument to the command rather than a standalone block to execute.
 
 =item * C<{ type =E<gt> "menuentry"|"submenu", header =E<gt> [ RAW_WORD, ... ], body =E<gt> LIST }>
 

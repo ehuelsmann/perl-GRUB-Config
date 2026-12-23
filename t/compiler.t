@@ -120,7 +120,7 @@ sub run_ir {
 
 my $simple = compile_text('source config.cfg tail' . "\n");
 is($simple->{format}, 'GRUB-IR', 'generates the specified format');
-is($simple->{version}, 4, 'uses the version that includes parse-unit boundaries');
+is($simple->{version}, 5, 'uses the version that includes command blocks');
 is($simple->{code}, [[1, 0], [21, 2], [0]], 'emits command, return check and main halt');
 is(
     $simple->{constants}[0]{operands},

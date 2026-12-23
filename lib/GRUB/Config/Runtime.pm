@@ -4,9 +4,11 @@ use v5.38;
 use Storable qw(dclone);
 use Scalar::Util qw(blessed refaddr);
 use Math::BigInt;
+use Hash::Util::FieldHash qw(fieldhash);
 use GRUB::Config::Translation;
 
 our $VERSION = '0.01';
+fieldhash my %blocks;
 
 sub new {
     my ($class, %args) = @_;
@@ -105,7 +107,7 @@ sub _program {
     _plain_data($p, {});
     _fail('invalid_ir', 'invalid program header')
         if ref($p) ne 'HASH' || ($p->{format} // '') ne 'GRUB-IR'
-            || !defined($p->{version}) || $p->{version} ne '4'
+            || !defined($p->{version}) || $p->{version} ne '5'
             || ref($p->{code}) ne 'ARRAY' || ref($p->{constants}) ne 'ARRAY'
             || ref($p->{source_map}) ne 'ARRAY' || ref($p->{parse_units}) ne 'ARRAY' || !_number($p->{slots})
             || !_number($p->{entry}, scalar $p->{code}->@*)
@@ -162,6 +164,14 @@ sub _program {
                     _fail('invalid_ir', "invalid operand type at $i");
                 }
             }
+            if (exists $command->{block}) {
+                my $block = $command->{block};
+                _fail('invalid_ir', "invalid command block at $i")
+                    if ref($block) ne 'HASH' || keys(%$block) != 2
+                        || !defined($block->{source}) || ref($block->{source})
+                        || $block->{source} !~ /\A\{.*\}\z/s
+                        || !_number($block->{address}, $bounds{a});
+            }
         } elsif ($op == 7 || $op == 9) {
             _fail('invalid_ir', "invalid registration at $i")
                 if ref($record) ne 'HASH' || !_number($record->{address}, $bounds{a});
@@ -209,6 +219,11 @@ sub _validate_ranges {
         if ($op == 7 || $op == 9) {
             $entries{$p->{constants}[$index]{address}} = 1;
             $menus{$p->{constants}[$index]{address}} = 1 if $op == 9;
+        }
+        if ($op == 1 || $op == 20) {
+            my $record = $p->{constants}[$index];
+            my $command = $op == 20 ? $record->{command} : $record;
+            $entries{$command->{block}{address}} = 1 if exists $command->{block};
         }
     }
     my @entries = sort { $a <=> $b } keys %entries;
@@ -296,6 +311,13 @@ sub _frame {
     my ($self, $program, $pc, $positional, $scope, $kind) = @_;
     return { runtime => $self, program => $program, pc => $pc, slots => [],
         positional => $positional, scope => $scope, kind => $kind, menu => 'root' };
+}
+
+sub _block_capability {
+    my ($self, $program, $record) = @_;
+    my $block = bless \do { my $token }, 'GRUB::Config::Runtime::Block';
+    $blocks{$block} = { env => $self->{env}, program => $program, address => $record->{address} };
+    return $block;
 }
 
 sub _status {
@@ -440,6 +462,74 @@ sub _candidate {
     return @matches == 1 ? $matches[0] : undef;
 }
 
+sub _response {
+    my ($self, $engine, $frame, $response, $invert) = @_;
+    _fail('callback', 'callback must return a hash', $frame) if ref($response) ne 'HASH';
+    if (exists $response->{action}) {
+        my $action = $response->{action};
+        _fail('callback', 'invalid callback action', $frame) if ref($action) ne 'HASH';
+        if (($action->{type} // '') eq 'execute_child') {
+            _fail('callback', 'child action cannot include a status', $frame)
+                if keys(%$response) != 1 || keys(%$action) != 2;
+            my $child = $action->{child};
+            _fail('callback', 'invalid source child', $frame)
+                if !blessed($child) || !$child->isa(__PACKAGE__) || !$child->{parent}
+                    || refaddr($child->{parent}) != refaddr($self) || $child->{scheduled}
+                    || refaddr($child->{env}) != refaddr($self->{env});
+            _fail('limit', 'frame limit exceeded', $frame) if $engine->{frames}->@* >= $self->{limits}{frames};
+            $child->{scheduled} = 1;
+            my $next = $child->_frame($child->{program}, $child->{program}{entry},
+                $frame->{positional}, $frame->{scope}, 'source');
+            $next->{menu} = $frame->{menu};
+            $next->{invert_return} = $invert;
+            if ($engine->{transfer}) {
+                ++$next->{pc} while $next->{program}{code}[$next->{pc}][0] != 0;
+                $self->_status(0);
+            }
+            push $engine->{frames}->@*, $next;
+            return;
+        }
+        if (($action->{type} // '') eq 'execute_block') {
+            _fail('callback', 'invalid execute_block action', $frame)
+                if keys(%$response) != 1 || keys(%$action) != 3 || ref($action->{resume}) ne 'CODE';
+            my $capability = $action->{block};
+            my $binding = blessed($capability) && $capability->isa('GRUB::Config::Runtime::Block')
+                ? $blocks{$capability} : undef;
+            _fail('callback', 'invalid block capability', $frame)
+                if !$binding || refaddr($binding->{env}) != refaddr($self->{env});
+            _fail('limit', 'frame limit exceeded', $frame) if $engine->{frames}->@* >= $self->{limits}{frames};
+            my $next = $self->_frame($binding->{program}, $binding->{address},
+                $frame->{positional}, $frame->{scope}, 'block');
+            $next->{menu} = $frame->{menu};
+            $next->{resume} = $action->{resume};
+            $next->{block} = $capability;
+            $next->{command_invert} = $invert;
+            my $end = $binding->{address};
+            ++$end while $binding->{program}{code}[$end][0] != 8;
+            $next->{pc} = $end if $engine->{transfer};
+            $self->_status(0) if $engine->{transfer};
+            push $engine->{frames}->@*, $next;
+            return;
+        }
+        if (($action->{type} // '') eq 'boot') {
+            _fail('callback', 'invalid boot status', $frame) if !_number($response->{status});
+            _fail('callback', 'invalid boot action response', $frame)
+                if keys(%$response) != 2 || keys(%$action) != 2;
+            _fail('callback', 'invalid boot observation', $frame) if ref($action->{observation}) ne 'HASH';
+            push $self->{env}{observations}->@*, dclone($action->{observation});
+            $self->_status($response->{status});
+            return 'boot_requested';
+        }
+        _fail('callback', 'unknown callback action', $frame);
+    }
+    _fail('callback', 'invalid command status response', $frame)
+        if keys(%$response) != 1 || !_number($response->{status});
+    $self->_status($response->{status});
+    $self->_invert_status if $invert;
+    $self->_advance_transfer($engine) if $engine->{transfer};
+    return;
+}
+
 sub _execute {
     my ($self, $engine) = @_;
     while ($engine->{frames}->@*) {
@@ -458,6 +548,24 @@ sub _execute {
             $engine->{loops} = [grep { $_->{frame} != $frame } $engine->{loops}->@*];
             $rt->{env}{return_pending} = 0 if $frame->{kind} eq 'function';
             $rt->_invert_status if $frame->{invert_return};
+            if ($frame->{kind} eq 'block') {
+                my $caller = $engine->{frames}[-1];
+                my $context = bless { runtime => $rt, frame => $caller, block => $frame->{block} },
+                    'GRUB::Config::Runtime::Context';
+                my $response;
+                my $ok = eval {
+                    $response = $frame->{resume}->($rt->{env}, { status => $rt->{env}{status} }, $context);
+                    1;
+                };
+                if (!$ok) {
+                    my $error = $@;
+                    _fail('callback', "block continuation failed: $error", $caller, $error);
+                }
+                my $outcome = $rt->_response($engine, $caller, $response, $frame->{command_invert});
+                return $outcome if $outcome;
+            } elsif ($engine->{transfer} && $frame->{kind} eq 'source') {
+                $rt->_advance_transfer($engine);
+            }
         } elsif ($op == 1 || $op == 20) {
             my $rec = $constants->[$a[0]];
             my $command = $op == 20 ? $rec->{command} : $rec;
@@ -469,6 +577,11 @@ sub _execute {
                 } else {
                     _fail('unsupported', 'redirections are unsupported by the GRUB 2.12 profile', $frame);
                 }
+            }
+            my $block;
+            if (exists $command->{block}) {
+                push @argv, $command->{block}{source};
+                $block = $rt->_block_capability($frame->{program}, $command->{block});
             }
             my $invert = $name eq '!';
             if ($invert) {
@@ -491,9 +604,11 @@ sub _execute {
                 $rt->_return_control($frame, \@argv, $invert);
                 next;
             }
-            my $context = bless { runtime => $rt, frame => $frame }, 'GRUB::Config::Runtime::Context';
+            my $context = bless { runtime => $rt, frame => $frame, block => $block },
+                'GRUB::Config::Runtime::Context';
             my $request = { name => $name, argv => [@argv], redirections => [],
                 phase => 'execute', location => { pc => $pc, ast_path => $frame->{program}{source_map}[$pc]{ast_path} } };
+            $request->{block} = $block if defined $block;
             my $callback = $name eq 'source' ? $rt->{source} : $rt->{dispatch};
             _fail('unsupported', 'source callback is not configured', $frame) if !$callback;
             my $response;
@@ -520,41 +635,8 @@ sub _execute {
                 push $engine->{frames}->@*, $next;
                 next;
             }
-            if (exists $response->{action}) {
-                my $action = $response->{action};
-                _fail('callback', 'invalid callback action', $frame) if ref($action) ne 'HASH';
-                if (($action->{type} // '') eq 'execute_child') {
-                    _fail('callback', 'child action cannot include a status', $frame)
-                        if keys(%$response) != 1 || keys(%$action) != 2;
-                    my $child = $action->{child};
-                    _fail('callback', 'invalid source child', $frame)
-                        if !blessed($child) || !$child->isa(__PACKAGE__) || !$child->{parent}
-                            || refaddr($child->{parent}) != refaddr($rt) || $child->{scheduled}
-                            || refaddr($child->{env}) != refaddr($rt->{env});
-                    _fail('limit', 'frame limit exceeded', $frame) if $engine->{frames}->@* >= $self->{limits}{frames};
-                    $child->{scheduled} = 1;
-                    my $next = $child->_frame($child->{program}, $child->{program}{entry},
-                        $frame->{positional}, $frame->{scope}, 'source');
-                    $next->{menu} = $frame->{menu};
-                    $next->{invert_return} = $invert;
-                    push $engine->{frames}->@*, $next;
-                    next;
-                }
-                if (($action->{type} // '') eq 'boot') {
-                    _fail('callback', 'invalid boot status', $frame) if !_number($response->{status});
-                    _fail('callback', 'invalid boot action response', $frame)
-                        if keys(%$response) != 2 || keys(%$action) != 2;
-                    _fail('callback', 'invalid boot observation', $frame) if ref($action->{observation}) ne 'HASH';
-                    push $rt->{env}{observations}->@*, dclone($action->{observation});
-                    $rt->_status($response->{status});
-                    return 'boot_requested';
-                }
-                _fail('callback', 'unknown callback action', $frame);
-            }
-            _fail('callback', 'invalid command status response', $frame)
-                if keys(%$response) != 1 || !_number($response->{status});
-            $rt->_status($response->{status});
-            $rt->_invert_status if $invert;
+            my $outcome = $rt->_response($engine, $frame, $response, $invert);
+            return $outcome if $outcome;
         } elsif ($op == 2) { $frame->{pc} = $a[0] }
         elsif ($op == 3) { $frame->{pc} = $a[0] if $rt->{env}{status} == 0 }
         elsif ($op == 4) { $frame->{pc} = $a[0] if $rt->{env}{status} != 0 }
@@ -688,13 +770,27 @@ sub _control {
     my $count = @$argv ? $argv->[0] : 1;
     $count = @eligible if $count > @eligible;
     my $target = $eligible[-$count];
+    $engine->{transfer} = { target => $target, name => $name };
+    $self->_advance_transfer($engine);
+}
+
+sub _advance_transfer {
+    my ($self, $engine) = @_;
+    my $transfer = $engine->{transfer};
+    my $target = $transfer->{target};
+    while ($engine->{frames}[-1] != $target->{frame}) {
+        my $current = $engine->{frames}[-1];
+        if ($current->{kind} eq 'block') {
+            ++$current->{pc} while $current->{program}{code}[$current->{pc}][0] != 8;
+            return;
+        }
+        my $removed = pop $engine->{frames}->@*;
+        $engine->{loops} = [grep { $_->{frame} != $removed } $engine->{loops}->@*];
+        $self->_invert_status if $removed->{invert_return};
+    }
     while ($engine->{loops}[-1] != $target) {
         my $inner = pop $engine->{loops}->@*;
         undef $inner->{frame}{slots}[$_] for $inner->{descriptor}{owned_slots}->@*;
-    }
-    while ($engine->{frames}[-1] != $target->{frame}) {
-        my $removed = pop $engine->{frames}->@*;
-        $self->_invert_status if $removed->{invert_return};
     }
     my $desc = $target->{descriptor};
     for my $slot ($desc->{owned_slots}->@*) {
@@ -703,7 +799,8 @@ sub _control {
         undef $target->{frame}{slots}[$slot];
     }
     $target->{frame}{slots}[ $desc->{status_slot} ] = $self->{env}{status};
-    $target->{frame}{pc} = $desc->{$name eq 'break' ? 'break_address' : 'continue_address'};
+    $target->{frame}{pc} = $desc->{$transfer->{name} eq 'break' ? 'break_address' : 'continue_address'};
+    delete $engine->{transfer};
 }
 
 sub _one {
@@ -949,6 +1046,7 @@ package GRUB::Config::Runtime::Context;
 use v5.38;
 use Storable qw(dclone);
 sub interpreter { $_[0]{runtime} }
+sub block { $_[0]{block} }
 sub record_observation { die "observation must be a hash\n" if ref($_[1]) ne 'HASH'; push $_[0]{runtime}{env}{observations}->@*, dclone($_[1]) }
 sub write_output { die "output channels are not implemented\n" }
 
@@ -983,6 +1081,8 @@ An optional C<glob_expand> callback receives an escaped, quote-aware pattern
 and returns complete replacement arguments in list context. An empty list or
 an absent callback retains the original expanded word. Source children inherit
 the callback; no host filesystem is accessed by the runtime.
+Command block arguments expose an opaque capability to the handler, which may
+schedule its body with an C<execute_block> action and a continuation.
 This implementation remains incomplete: some case patterns, the zero positional
 parameter, substitution evaluators, and menu header handling
 are not fully implemented. Unsupported operations raise errors rather than

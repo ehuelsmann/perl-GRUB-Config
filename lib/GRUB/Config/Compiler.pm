@@ -21,7 +21,7 @@ sub compile {
     my ($class, $ast) = @_;
     my $self = bless {
         program => {
-            format => 'GRUB-IR', version => 4, entry => 0, slots => 0,
+            format => 'GRUB-IR', version => 5, entry => 0, slots => 0,
             constants => [], code => [], source_map => [], parse_units => [],
         },
         deferred => [],
@@ -283,7 +283,17 @@ sub _command_record {
         $self->_error($path, 'inconsistent command word nodes')
             if !_equal($word, $all_word_nodes[$i]);
     }
-    return { name => $name_word, operands => \@operands };
+    my $record = { name => $name_word, operands => \@operands };
+    if (exists $node->{block}) {
+        my $block = $node->{block};
+        $self->_error("$path.block", 'invalid command block') if ref($block) ne 'HASH';
+        my $source = $self->_string($block->{source}, "$path.block.source");
+        $self->_error("$path.block.source", 'block source must include braces')
+            if $source !~ /\A\{.*\}\z/s;
+        $self->_node($block->{body}, 'list', "$path.block.body");
+        $record->{block} = { source => $source };
+    }
+    return $record;
 }
 
 sub _equal {
@@ -315,13 +325,18 @@ sub _statement {
     $self->_error($path, 'expected statement') if ref($node) ne 'HASH';
     my $type = $node->{type} // '';
     if ($type eq 'command') {
-        $self->_emit('COMMAND', $path, $self->_constant($self->_command_record($node, $path)));
+        my $index = $self->_constant($self->_command_record($node, $path));
+        $self->_defer($self->{program}{constants}[$index]{block}, 'address',
+            $node->{block}{body}, "$path.block.body", 0) if exists $node->{block};
+        $self->_emit('COMMAND', $path, $index);
     } elsif ($type eq 'break' || $type eq 'continue') {
         my $command = $self->_command_record($node, $path);
         $self->_error($path, 'loop-control type does not match command name')
             if $command->{name}{raw} ne $type;
-        $self->_emit('LOOP_CONTROL', $path,
-            $self->_constant({ kind => $type, command => $command }));
+        my $index = $self->_constant({ kind => $type, command => $command });
+        $self->_defer($self->{program}{constants}[$index]{command}{block}, 'address',
+            $node->{block}{body}, "$path.block.body", 0) if exists $node->{block};
+        $self->_emit('LOOP_CONTROL', $path, $index);
     } elsif ($type eq 'block') {
         $self->_list($node->{body}, "$path.body");
     } elsif ($type eq 'negation') {
@@ -586,7 +601,7 @@ GRUB::Config::Compiler - compile configuration ASTs into GRUB-IR instructions
 
 =head1 DESCRIPTION
 
-Requires Perl 5.38. Produces version 4 of the compiler/interpreter contract in
+Requires Perl 5.38. Produces version 5 of the compiler/interpreter contract in
 C<OPCODES.md>. Compilation never executes commands, expands words, loads source
 files, or accesses boot state. Input ASTs are not mutated and constant records
 are copied. Errors identify an AST path.
@@ -615,7 +630,7 @@ because the parser does not attach source locations.
 Raw words are preserved; compilation cannot correct
 parser information loss or establish conformance to a particular GRUB version.
 See C<OPCODES.md> for the bytecode contract and remaining language boundaries.
-Loop-control instructions require the interpreter to implement the version 4
+Loop-control instructions require the interpreter to implement the version 5
 runtime loop stack; the compiler does not execute or resolve dynamic counts.
 
 =cut

@@ -1,6 +1,6 @@
-# Compiler/interpreter contract: GRUB-IR version 4
+# Compiler/interpreter contract: GRUB-IR version 5
 
-**Status: GRUB-IR version 4 contract with a restricted compiler/runtime profile.**
+**Status: GRUB-IR version 5 contract with a restricted compiler/runtime profile.**
 
 ## Completeness assessment
 
@@ -54,7 +54,7 @@ arrays, and hashes, with no callbacks, blessed objects, or executable Perl.
 ```perl
 {
     format     => 'GRUB-IR',
-    version    => 4,
+    version    => 5,
     entry      => 0,
     slots      => 3,
     constants  => [...],
@@ -84,7 +84,7 @@ GRUB's config-file loader skips some comment lines before parsing; this parser
 retains them as empty units.
 Ranges are metadata: normal execution follows the instructions, including
 compiler-emitted return checks, without interpreting unit boundaries. The runtime
-validates their coverage and rejects version 3 programs.
+validates their coverage and rejects older program versions.
 
 `translatable_strings` is a deduplicated array of literal message keys extracted
 from executable words, including deferred function and menu bodies, loop words,
@@ -142,6 +142,7 @@ See `RUNTIME.md` for GRUB whitespace, `$@`/`$*`, and scope rules.
 Version 2 added the `command_substitution` word-part type. Version 3 added
 runtime loop tracking and loop-control instructions, retaining earlier opcode
 IDs. Version 4 requires parse-unit metadata and unit-entry function registration.
+Version 5 adds deferred command block operands; older versions are rejected.
 The raw spelling is authoritative for quoting and expansions; some word
 positions, including loop words and case patterns, are
 currently represented only as raw text.
@@ -162,8 +163,17 @@ A command record has one name word and one ordered operand stream:
 {
     name => WORD,
     operands => [WORD, WORD, ...],
+    block => { source => '{ ... }', address => BODY_ADDRESS }, # optional
 }
 ```
+
+The optional block source includes the original braces; its address starts a
+deferred body ending in `RETURN`. Nested block bodies are separate deferred
+ranges. The runtime validates these entries just like other deferred bodies,
+and does not execute them at command dispatch unless requested by the handler.
+The source is passed as the last literal argument; a host handler also receives
+an opaque executable capability. Blocks do not introduce independent parse
+units. See `RUNTIME.md` for scheduling and continuation semantics.
 
 The command name is not an argument. The raw `arguments` array and parsed
 `argument_nodes` must agree in length and spelling. Inconsistent AST views
@@ -196,7 +206,7 @@ interpreter, not Perl's regex engine.
 ## Opcode table
 
 `C` denotes a constant index, `A` an instruction address, and `S` a temporary
-slot index. Opcode IDs are fixed for format version 4.
+slot index. Opcode IDs are fixed for format version 5.
 
 | ID | Instruction | Effect |
 | --- | --- | --- |
