@@ -242,10 +242,26 @@ not classified as specialized nodes by the parser.
 
 ## Runtime state and calls
 
+Function and menu frames own mutable positional scopes shared with sourced
+children. Expansion and positional iterators consult
+the current scope.
+
+Expanded command names `shift` and `setparams` are reserved controls that
+modify the current positional scope; see `RUNTIME.md` for arguments and statuses.
+
+The expanded command name `return` is reserved. In a function frame it
+validates its status and unwinds the function frame and its loop contexts,
+preserving negation and caller continuations; see `RUNTIME.md` for boundaries.
+
+`return` directly in a source or menu frame with a positional scope is
+unsupported: whole-program compilation does not preserve the incremental parse
+units needed to reproduce upstream return-flag propagation. Called functions
+may return normally. See `RUNTIME.md` for the source/menu boundary.
+
 The interpreter owns PC, status, variables, runtime function bindings, menu
 registrations, transient channels, and an in-memory persistent-state overlay.
-A frame owns its program reference, PC, temporary slots, positional arguments,
-and return continuation. Calls allocate new frames.
+A frame owns its program reference, PC, temporary slots, positional-scope
+reference, and return continuation. Calls allocate new frames.
 
 `COMMAND` dispatches through a generic host callback and runtime function
 bindings, with interpreter-reserved controls and an explicit source handler

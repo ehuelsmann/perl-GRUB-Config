@@ -3,6 +3,7 @@ package GRUB::Config::Runtime;
 use v5.38;
 use Storable qw(dclone);
 use Scalar::Util qw(blessed refaddr);
+use Math::BigInt;
 use GRUB::Config::Translation;
 
 our $VERSION = '0.01';
@@ -268,9 +269,9 @@ sub _word_record {
 }
 
 sub _frame {
-    my ($self, $program, $pc, $params, $scope, $kind) = @_;
+    my ($self, $program, $pc, $positional, $scope, $kind) = @_;
     return { runtime => $self, program => $program, pc => $pc, slots => [],
-        params => $params, scope => $scope, kind => $kind, menu => 'root' };
+        positional => $positional, scope => $scope, kind => $kind, menu => 'root' };
 }
 
 sub _status {
@@ -293,7 +294,7 @@ sub run {
     local $self->{running} = 1;
     local $self->{env}{active} = 1;
     $self->_status(0);
-    push $engine->{frames}->@*, $self->_frame($program, $program->{entry}, [], {}, 'main');
+    push $engine->{frames}->@*, $self->_frame($program, $program->{entry}, undef, {}, 'main');
     my $outcome = $self->_execute($engine);
     return $self->_result($outcome);
 }
@@ -359,7 +360,7 @@ sub boot_menu {
                 my $compiled = eval { $program = $self->{compile_input}->($input->{source}); 1 };
                 if (!$compiled) { my $error = $@; _fail('callback', "menu compilation failed: $error", undef, $error) }
                 $program = _program($program);
-                my $frame = $self->_frame($program, $program->{entry}, [], {}, 'input');
+                my $frame = $self->_frame($program, $program->{entry}, undef, {}, 'input');
                 $frame->{menu} = $menu;
                 push $engine->{frames}->@*, $frame;
                 my $outcome = $self->_execute($engine);
@@ -385,7 +386,7 @@ sub boot_menu {
             if (!exists $self->{env}{menus}{$menu}) {
                 $self->{env}{menus}{$menu} = [];
                 my $frame = $self->_frame($binding->{program}, $binding->{address},
-                    [ $binding->{params}->@* ], {}, 'menu');
+                    { params => [ $binding->{params}->@* ] }, {}, 'menu');
                 $frame->{menu} = $menu;
                 push $engine->{frames}->@*, $frame;
                 my $outcome = $self->_execute($engine);
@@ -395,7 +396,7 @@ sub boot_menu {
         }
         _fail('menu', 'selector continues beyond a menu entry') if @parts;
         my $frame = $self->_frame($binding->{program}, $binding->{address},
-            [ $binding->{params}->@* ], {}, 'menu');
+            { params => [ $binding->{params}->@* ] }, {}, 'menu');
         $frame->{menu} = $menu;
         push $engine->{frames}->@*, $frame;
         return $self->_result($self->_execute($engine), $selected_key);
@@ -454,6 +455,15 @@ sub _execute {
                 $rt->_control($engine, $frame, $name, \@argv, $invert);
                 next;
             }
+            if ($name eq 'shift' || $name eq 'setparams') {
+                $rt->_positional_control($frame, $name, \@argv);
+                $rt->_invert_status if $invert;
+                next;
+            }
+            if ($name eq 'return') {
+                $rt->_return_control($engine, $frame, \@argv, $invert);
+                next;
+            }
             my $context = bless { runtime => $rt, frame => $frame }, 'GRUB::Config::Runtime::Context';
             my $request = { name => $name, argv => [@argv], redirections => [],
                 phase => 'execute', location => { pc => $pc, ast_path => $frame->{program}{source_map}[$pc]{ast_path} } };
@@ -477,7 +487,7 @@ sub _execute {
                 my $binding = $rt->{env}{functions}{$name};
                 _fail('unsupported', "unknown command $name", $frame) if !$binding;
                 _fail('limit', 'frame limit exceeded', $frame) if $engine->{frames}->@* >= $self->{limits}{frames};
-                my $next = $rt->_frame($binding->{program}, $binding->{address}, \@argv, {}, 'function');
+                my $next = $rt->_frame($binding->{program}, $binding->{address}, { params => \@argv }, {}, 'function');
                 $next->{menu} = $frame->{menu};
                 $next->{invert_return} = $invert;
                 push $engine->{frames}->@*, $next;
@@ -497,8 +507,7 @@ sub _execute {
                     _fail('limit', 'frame limit exceeded', $frame) if $engine->{frames}->@* >= $self->{limits}{frames};
                     $child->{scheduled} = 1;
                     my $next = $child->_frame($child->{program}, $child->{program}{entry},
-                        [ $frame->{params}->@* ], $frame->{scope}, 'source');
-                    $next->{translation_scope} = $frame->{translation_scope} // ($frame->{kind} eq 'function' || $frame->{kind} eq 'menu');
+                        $frame->{positional}, $frame->{scope}, 'source');
                     $next->{menu} = $frame->{menu};
                     $next->{invert_return} = $invert;
                     push $engine->{frames}->@*, $next;
@@ -532,7 +541,7 @@ sub _execute {
             $rt->_register_menu($constants->[$a[0]], $frame);
             $self->_status(0);
         } elsif ($op == 10) {
-            my @items = $a[2] eq 'positional' ? $frame->{params}->@*
+            my @items = $a[2] eq 'positional' ? ($frame->{positional} ? $frame->{positional}{params}->@* : ())
                 : map { $rt->_expand($_->{raw}, $frame) } $constants->[$a[1]]->@*;
             $frame->{slots}[$a[0]] = \@items;
         } elsif ($op == 11) {
@@ -565,6 +574,78 @@ sub _execute {
         }
     }
     return 'completed';
+}
+
+sub _grub_unsigned {
+    my ($text) = @_;
+    $text =~ s/\A[ \t\r\n]+//;
+    my $base = 10;
+    if ($text =~ s/\A0x//) { $base = 16 }
+    elsif ($text =~ /\A0[0-7]/) { $base = 8 }
+    my $n = Math::BigInt->new(0);
+    my $max = Math::BigInt->new('18446744073709551615');
+    my $digits = 0;
+    while (length $text) {
+        my $c = substr($text, 0, 1);
+        last if $c !~ /[0-9a-fA-F]/;
+        my $digit = $c =~ /[0-9]/ ? 0 + $c : 10 + ord(lc($c)) - ord('a');
+        last if $digit >= $base;
+        my $next = $n->copy->bmul($base)->badd($digit);
+        return (undef, 11, 1) if $next->bcmp($max) > 0;
+        $n = $next;
+        ++$digits;
+        substr($text, 0, 1, '');
+    }
+    return ($n, $digits ? 0 : 10, length($text) > 0);
+}
+
+sub _positional_control {
+    my ($self, $frame, $name, $argv) = @_;
+    my $scope = $frame->{positional};
+    if ($name eq 'setparams') {
+        $self->_status($scope ? 0 : 17);
+        $scope->{params} = [@$argv] if $scope;
+        return;
+    }
+    if (!$scope) { $self->_status(0); return }
+    if (@$argv > 1) { $self->_status(18); return }
+    my $count = 1;
+    if (@$argv) {
+        my ($number, $error, $trailing) = _grub_unsigned($argv->[0]);
+        if ($trailing || $error == 11) { $self->_status(18); return }
+        $count = $number->bstr;
+    }
+    if ($count > $scope->{params}->@*) { $self->_status(18); return }
+    splice $scope->{params}->@*, 0, 0 + $count;
+    $self->_status(0);
+}
+
+sub _return_control {
+    my ($self, $engine, $frame, $argv, $invert) = @_;
+    if (!$frame->{positional} || @$argv > 1) {
+        $self->_status(18);
+        $self->_invert_status if $invert;
+        return;
+    }
+    my $status = $self->{env}{status};
+    if (@$argv) {
+        my ($number, $error, $trailing) = _grub_unsigned($argv->[0]);
+        if ($error || $trailing) {
+            $self->_status($error || 18);
+            $self->_invert_status if $invert;
+            return;
+        }
+        _fail('unsupported', 'return status outside signed 32-bit range', $frame)
+            if $number > 2147483647;
+        $status = 0 + $number->bstr;
+    }
+    _fail('unsupported', 'return in source or menu scope requires incremental execution', $frame)
+        if $frame->{kind} ne 'function';
+    $self->_status($status);
+    $self->_invert_status if $invert;
+    pop $engine->{frames}->@*;
+    $engine->{loops} = [grep { $_->{frame} != $frame } $engine->{loops}->@*];
+    $self->_invert_status if $frame->{invert_return};
 }
 
 sub _control {
@@ -663,8 +744,8 @@ sub _translate {
         ? $self->{env}{translations}{$message} : $message;
     return GRUB::Config::Translation::interpolate($template, sub ($name) {
         return '' if !exists $allowed{$name};
-        return scalar($frame->{params}->@*)
-            if $name eq '#' && ($frame->{translation_scope} // ($frame->{kind} eq 'function' || $frame->{kind} eq 'menu'));
+        return scalar($frame->{positional}{params}->@*)
+            if $name eq '#' && $frame->{positional};
         return $self->{env}{variables}{$name} // '';
     });
 }
@@ -708,8 +789,9 @@ sub _expand {
             $i += $length;
             _fail('unsupported', 'positional list expansion is not implemented', $frame) if $name eq '@' || $name eq '*';
             _fail('unsupported', 'the zero positional parameter is not implemented', $frame) if $name eq '0';
-            my $value = $name eq '#' ? scalar($frame->{params}->@*)
-                : $name =~ /\A[0-9]+\z/ ? ($frame->{params}[$name - 1] // '')
+            my $params = $frame->{positional} ? $frame->{positional}{params} : [];
+            my $value = $name eq '#' ? ($frame->{positional} ? scalar(@$params) : '')
+                : $name =~ /\A[0-9]+\z/ ? ($params->[$name - 1] // '')
                 : ($self->{env}{variables}{$name} // '');
             _fail('unsupported', 'unquoted variable splitting is not implemented', $frame)
                 if !$quote && $value =~ /\s/;

@@ -25,6 +25,8 @@ GRUB 2.12-compatible boot predictor. It has not been validated against Debian
 
 * Execution supports command callbacks, functions, source children, loop
   control, state snapshots, and basic menu registration and selection.
+  `shift` and `setparams` update positional scopes; `return` transfers from
+  function frames, but is unsupported directly in scoped source or menu frames.
   `boot_menu` resolves unique indexes, IDs, and titles, including `>`-separated
   submenu paths. Missing or ambiguous candidates are offered as unresolved;
   no GRUB fallback policy is assumed. Menu headers support titles, positional
@@ -132,6 +134,10 @@ runtime exceptions instead of returning success-shaped results.
 
 ## State ownership
 
+Functions and menu bodies own mutable positional scopes; source children
+share the caller's scope. Positional expansion,
+translated `$#`, and positional loops read that scope.
+
 The runtime owns:
 
 * A variable map of strings, with unset values distinguishable from empty
@@ -147,8 +153,8 @@ immutable runtime-owned data; callbacks receive snapshots, not writable internal
 hashes. State changes go through a restricted context API.
 
 Each execution frame contains its owning program, PC, slots, positional
-arguments, return continuation, channel context, menu context, and loop-scope
-identity. Continuations carry both a program reference and an address.
+scope reference, return continuation, channel context, menu context, and
+loop-scope identity. Continuations carry both a program reference and an address.
 
 Functions get fresh slots and positional arguments, share variables and
 function bindings, and start a fresh loop-control scope. Sourced configurations
@@ -159,8 +165,9 @@ isolation behavior rather than approximate it.
 
 The status is interpreter state exposed as the special variable `?`; updates
 from opcode execution and command completion keep it consistent. Positional
-variables, `#`, `*`, and `@` derive from the current frame, not ordinary map
-entries. Protected special variables cannot be overwritten through `set_var`.
+variables, `#`, `*`, and `@` derive from the current positional scope, not
+ordinary map entries. Without a scope, supported positional expansions are
+empty. Protected special variables cannot be overwritten through `set_var`.
 
 ## Instruction engine
 
@@ -272,9 +279,38 @@ Resolve interpreter-reserved control operations first, then the explicit
 then checks runtime function bindings. A recognized command's nonzero status
 does not trigger function fallback. If neither mechanism handles the name,
 raise an unsupported-operation error. This keeps functions from overriding
-interpreter loop control or source semantics. Any further target-specific command-name behavior,
+interpreter controls or source semantics. Any further target-specific command-name behavior,
 such as assignment commands, must be explicitly implemented, not silently
 inferred for unknown names.
+
+`shift` and `setparams` are reserved runtime commands resolved after expansion.
+`shift` removes one positional argument by default, or the specified count; an
+excess count or invalid argument returns status 18 without changing parameters.
+Outside a positional scope it succeeds without inspecting arguments. `setparams`
+replaces all arguments (including with an empty list), or returns status 17
+outside a scope. Source children and their callers see the same changes.
+Numeric parsing uses the upstream GRUB 2.12 unsigned 64-bit model; empty
+`shift` counts follow upstream's zero-count behavior.
+
+`return` is a reserved runtime command. In a function frame, no argument
+returns the preceding status; one unsigned numeric argument sets the return
+status. Invalid arguments produce an error status without transferring control.
+Successful transfer discards the function's loop contexts and frame, applies
+negation, and resumes its caller. Outside a positional scope it returns status
+18. Invalid numbers return status 10, overflow returns 11, and extra arguments
+or trailing characters return 18. Values beyond signed 32-bit range raise an
+unsupported-operation error rather than assuming a target-specific C conversion.
+
+**Source and menu boundary:** Upstream GRUB reads sourced files and menu source
+in incremental parse units; its return flag can affect subsequent units while
+they continue to be read. This runtime compiles each input as a whole program
+and cannot reproduce that behavior. A valid `return` executed directly in a
+source or menu frame with a positional scope therefore raises an
+unsupported-operation error rather than incorrectly unwinding the caller.
+Function calls made from those frames can still return normally. Source and
+menu execution otherwise retain their existing runtime contracts, including
+source-child completion status; these are not claimed to match all upstream
+source-command behavior.
 
 An expanded first command word equal to `!` consumes the next expanded word
 as the command name. On command completion, success becomes status 1 and any
