@@ -14,6 +14,7 @@ my %OP = (
     CASE_NO_MATCH => 13, CLEAR_SLOT => 14,
     SAVE_STATUS => 16, RESTORE_STATUS => 17,
     LOOP_ENTER => 18, LOOP_LEAVE => 19, LOOP_CONTROL => 20,
+    JUMP_RETURN => 21,
 );
 
 sub compile {
@@ -137,6 +138,7 @@ sub _unit_list {
     }
     for my $unit ($units->@*) {
         my $start = $self->_address;
+        my @returns;
         if ($unit->{start} == $unit->{end}) {
             push $self->{program}{parse_units}->@*, { start => $start, end => $start };
             next;
@@ -166,7 +168,9 @@ sub _unit_list {
                     || ($i == $unit->{end} - 1 && $unit->{end} < @$items && !$ends_line);
             next if ref($item->{statement}) eq 'HASH' && ($item->{statement}{type} // '') eq 'function';
             $self->_statement($item->{statement}, "$where.statement");
+            push @returns, $self->_emit('JUMP_RETURN', "$where.statement", 0);
         }
+        $self->_patch($_, $self->_address) for @returns;
         push $self->{program}{parse_units}->@*, { start => $start, end => $self->_address };
     }
 }
@@ -176,6 +180,7 @@ sub _list {
     $self->_node($list, 'list', $path);
     my $items = $self->_array($list->{items}, "$path.items");
     $self->_emit('SET_STATUS', $path, 0) if !@$items;
+    my @returns;
     for my $i (0 .. $#$items) {
         my $item = $items->[$i];
         my $where = "$path.items[$i]";
@@ -187,7 +192,9 @@ sub _list {
                     || ($separator ne ';' && $separator ne "\n");
         }
         $self->_statement($item->{statement}, "$where.statement");
+        push @returns, $self->_emit('JUMP_RETURN', "$where.statement", 0);
     }
+    $self->_patch($_, $self->_address) for @returns;
 }
 
 sub _word {
@@ -370,11 +377,12 @@ sub _if {
     my ($self, $node, $path) = @_;
     my $clauses = $self->_array($node->{clauses}, "$path.clauses");
     $self->_error($path, 'if needs a clause') if !@$clauses;
-    my @ends;
+    my (@ends, @returns);
     for my $i (0 .. $#$clauses) {
         my $clause = $clauses->[$i];
         $self->_error($path, 'invalid if clause') if ref($clause) ne 'HASH';
         $self->_list($clause->{condition}, "$path.clauses[$i].condition");
+        push @returns, $self->_emit('JUMP_RETURN', $path, 0);
         my $failure = $self->_emit('JUMP_FAILURE', $path, 0);
         $self->_list($clause->{body}, "$path.clauses[$i].body");
         push @ends, $self->_emit('JUMP', $path, 0);
@@ -386,6 +394,7 @@ sub _if {
         $self->_emit('SET_STATUS', $path, 0);
     }
     $self->_patch($_, $self->_address) for @ends;
+    $self->_patch($_, $self->_address) for @returns;
 }
 
 sub _loop {
@@ -395,7 +404,7 @@ sub _loop {
         $self->_emit('SET_STATUS', $path, 0);
         $self->_emit('SAVE_STATUS', $path, $status);
     }
-    my ($head, $exit, $iterator);
+    my ($head, $exit, $iterator, @returns);
     my $descriptor_index = $self->_constant({});
     my $descriptor = $self->{program}{constants}[$descriptor_index];
     if ($node->{type} eq 'for') {
@@ -417,14 +426,17 @@ sub _loop {
         $self->_emit('LOOP_ENTER', $path, $descriptor_index);
         $head = $self->_address;
         $self->_list($node->{condition}, "$path.condition");
+        push @returns, $self->_emit('JUMP_RETURN', $path, 0);
         $exit = $self->_emit($node->{type} eq 'while' ? 'JUMP_FAILURE' : 'JUMP_SUCCESS', $path, 0);
     }
     $self->_list($node->{body}, "$path.body");
+    push @returns, $self->_emit('JUMP_RETURN', $path, 0);
     $self->_emit('SAVE_STATUS', $path, $status) if $node->{type} eq 'for';
     $self->_emit('JUMP', $path, $head);
     my $break_finish = $self->_address;
     $self->_emit('RESTORE_STATUS', $path, $status);
     my $normal_finish = $self->_address;
+    $self->_patch($_, $normal_finish) for @returns;
     $self->_patch($exit, $node->{type} eq 'for' ? $break_finish : $normal_finish);
     $self->_emit('CLEAR_SLOT', $path, $status);
     $self->_emit('CLEAR_SLOT', $path, $iterator) if defined $iterator;
@@ -463,7 +475,7 @@ sub _case {
     $self->_emit('EXPAND_ONE', $path, $slot,
         $self->_constant($self->_raw_word($node->{value}, "$path.value")));
     $self->_emit('SET_STATUS', $path, 0);
-    my (@tests, @bodies, @misses, @transfers);
+    my (@tests, @bodies, @misses, @transfers, @returns);
     for my $i (0 .. $#$arms) {
         my $arm = $arms->[$i];
         $self->_error($path, 'invalid case arm') if ref($arm) ne 'HASH';
@@ -472,6 +484,7 @@ sub _case {
             $self->_constant($self->_patterns($arm->{patterns}, "$path.arms[$i].patterns")), 0);
         $bodies[$i] = $self->_address;
         $self->_list($arm->{body}, "$path.arms[$i].body");
+        push @returns, $self->_emit('JUMP_RETURN', $path, 0);
         my $terminator = $arm->{terminator};
         $self->_error($path, 'invalid case terminator')
             if defined($terminator) && $terminator ne ';;' && $terminator ne ';&' && $terminator ne ';;&';
@@ -481,6 +494,7 @@ sub _case {
     }
     my $end = $self->_address;
     $self->_emit('CLEAR_SLOT', $path, $slot);
+    $self->_patch($_, $end) for @returns;
     for my $i (0 .. $#$arms) {
         $self->_patch($misses[$i], $i < $#$arms ? $tests[$i + 1] : $end);
         my ($jump, $terminator) = $transfers[$i]->@*;
@@ -497,7 +511,7 @@ sub _validate {
     my ($self) = @_;
     # Operand layouts: address, constant, slot, integer, and iteration mode.
     my @layouts = ('', 'c', 'a', 'a', 'a', 'n', '', 'c', '', 'c',
-        'scm', 'sca', 'sc', 'sca', 's', 'c', 's', 's', 'c', '', 'c');
+        'scm', 'sca', 'sc', 'sca', 's', 'c', 's', 's', 'c', '', 'c', 'a');
     my $program = $self->{program};
     my %bounds = (
         a => scalar $program->{code}->@*,
@@ -584,6 +598,8 @@ opcodes and operands. Addresses are instruction indexes. Function and menu
 bodies are deferred until after the main C<HALT> and terminate with
 C<RETURN>. Direct function definitions are registered at the start of their
 parse unit without changing the prior status.
+Compiler-emitted C<JUMP_RETURN> checks identify command-list and control-flow
+return checkpoints; the runtime need not infer them from source structure.
 
 =head1 CAVEATS
 

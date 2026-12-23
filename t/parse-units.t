@@ -100,13 +100,13 @@ is(\@seen, [['record', ['child']]], 'sourced programs use their own unit boundar
 my $program = compile_text("record one; record two\nrecord three\nmenuentry x { record four\nrecord five; }\n");
 is(scalar($program->{parse_units}->@*), 5, 'IR records main and deferred menu unit boundaries');
 is($program->{parse_units}[0]{start}, 0, 'first unit starts at entry');
-is($program->{parse_units}[0]{end}, 2, 'same-line commands share a unit');
+is($program->{parse_units}[0]{end}, 4, 'same-line commands share a unit');
 $runtime->run($program);
 pass('valid unit metadata is accepted by the runtime');
 my $empty_program = compile_text("\nrecord one\n\nrecord two\n\n");
 is($empty_program->{parse_units}, [
-    { start => 0, end => 0 }, { start => 0, end => 1 },
-    { start => 1, end => 1 }, { start => 1, end => 2 }, { start => 2, end => 2 },
+    { start => 0, end => 0 }, { start => 0, end => 2 },
+    { start => 2, end => 2 }, { start => 2, end => 4 }, { start => 4, end => 4 },
 ], 'IR preserves empty units as zero-length ranges');
 $runtime->run($empty_program);
 pass('runtime accepts empty unit ranges');

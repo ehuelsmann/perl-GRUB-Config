@@ -110,6 +110,8 @@ sub run_ir {
                         ? $target->{break_address} : $target->{continue_address};
                 }
             }
+        } elsif ($op == 21) {
+            $pc = $args[0] if $state->{return_pending};
         } else {
             die "unknown opcode $op\n";
         }
@@ -119,7 +121,7 @@ sub run_ir {
 my $simple = compile_text('source config.cfg tail' . "\n");
 is($simple->{format}, 'GRUB-IR', 'generates the specified format');
 is($simple->{version}, 4, 'uses the version that includes parse-unit boundaries');
-is($simple->{code}, [[1, 0], [0]], 'emits command and main halt');
+is($simple->{code}, [[1, 0], [21, 2], [0]], 'emits command, return check and main halt');
 is(
     $simple->{constants}[0]{operands},
     [

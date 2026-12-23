@@ -205,16 +205,15 @@ is(\@seen, [['record', ['more', '1']], ['record', ['from source', 'tail', '2']]]
     'menu and source share mutable positional scope');
 
 $sources{ret} = "return 2\n";
-like('' . dies { $runtime->run(compile_text("function f { source ret; }\nf\n")) },
-    qr/unsupported: return in source or menu scope/, 'return in source scope fails explicitly');
-is($runtime->run(compile_text("record recovered\n"))->{status}, 0, 'return boundary errors release runtime state');
+is($runtime->run(compile_text("function f { source ret; }\nf\n"))->{status}, 2,
+    'return in source scope propagates to the function');
+is($runtime->run(compile_text("record recovered\n"))->{status}, 0, 'a subsequent run starts with clean return state');
 my $menu_return = GRUB::Config::Runtime->new(
     dispatch_command => sub { return { status => 0 } },
     select_menu => sub ($items, $selected, $context) { return { type => 'item', key => $items->[0]{key} } },
 );
 $menu_return->run(compile_text("menuentry only { return 2; }\n"));
-like('' . dies { $menu_return->boot_menu }, qr/unsupported: return in source or menu scope/,
-    'return in menu scope fails explicitly');
+is($menu_return->boot_menu->{status}, 2, 'return in menu scope is supported');
 
 @seen = ();
 $sources{ret} = 'return; record "$?"' . "\n";

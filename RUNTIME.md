@@ -25,8 +25,8 @@ GRUB 2.12-compatible boot predictor. It has not been validated against Debian
 
 * Execution supports command callbacks, functions, source children, loop
   control, state snapshots, and basic menu registration and selection.
-  `shift` and `setparams` update positional scopes; `return` transfers from
-  function frames, but is unsupported directly in scoped source or menu frames.
+  `shift` and `setparams` update positional scopes; `return` sets a shared flag
+  checked by compiler-emitted instructions in function, source, and menu frames.
   `boot_menu` resolves unique indexes, IDs, and titles, including `>`-separated
   submenu paths. Missing or ambiguous candidates are offered as unresolved;
   no GRUB fallback policy is assumed. Menu headers support titles, positional
@@ -298,25 +298,37 @@ outside a scope. Source children and their callers see the same changes.
 Numeric parsing uses the upstream GRUB 2.12 unsigned 64-bit model; empty
 `shift` counts follow upstream's zero-count behavior.
 
-`return` is a reserved runtime command. In a function frame, no argument
+`return` is a reserved runtime command. In a positional scope, no argument
 returns the preceding status; one unsigned numeric argument sets the return
 status. Invalid arguments produce an error status without transferring control.
-Successful transfer discards the function's loop contexts and frame, applies
-negation, and resumes its caller. Outside a positional scope it returns status
+Valid commands set the shared return flag and apply command negation.
+Compiler-emitted checks direct control through cleanup and frame completion,
+which applies caller negation. Outside a positional scope it returns status
 18. Invalid numbers return status 10, overflow returns 11, and extra arguments
 or trailing characters return 18. Values beyond signed 32-bit range raise an
 unsupported-operation error rather than assuming a target-specific C conversion.
 
-**Source and menu boundary:** Upstream GRUB reads sourced files and menu source
-in incremental parse units; its return flag can affect subsequent units while
-they continue to be read. The compiler retains unit boundaries, but the runtime
-does not yet implement return-flag propagation between units. A valid `return` executed directly in a
-source or menu frame with a positional scope therefore raises an
-unsupported-operation error rather than incorrectly unwinding the caller.
-Function calls made from those frames can still return normally. Source and
-menu execution otherwise retain their existing runtime contracts, including
-source-child completion status; these are not claimed to match all upstream
-source-command behavior.
+**Return execution scope:** `run` and `boot_menu` establish
+`local $environment->{return_pending} = 0` for their execution lifetime.
+Source children share that flag; normal completion and exceptions release the
+binding automatically. Function entry inherits the current flag. Function
+completion clears it, even if the function did not execute a `return`.
+That reset is explicit: a nested `local` binding would restore the incoming
+flag, which differs from upstream GRUB's clearing rule. Source/menu frame
+completion does not clear it within the enclosing execution.
+
+**Source and menu boundary:** Compiler-emitted `JUMP_RETURN` instructions check
+the flag after statements and at control-flow checkpoints. A return skips the
+remaining statements in its current unit, but source/menu loaders proceed to
+later units. The first statement of each later unit still executes; its
+post-statement check can skip the rest. Called functions inherit the flag and
+clear it on completion, allowing subsequent commands to resume. The runtime
+does not infer these checkpoints from frame kinds or unit metadata.
+
+Source-child completion still propagates its status through the existing
+callback API. Upstream GRUB's `source` command returns zero after loading;
+this intentional API difference remains. Parsing and compilation errors still
+occur before execution, not incrementally.
 
 An expanded first command word equal to `!` consumes the next expanded word
 as the command name. On command completion, success becomes status 1 and any

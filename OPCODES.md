@@ -82,8 +82,8 @@ comment-only lines are represented by zero-length ranges. Empty input or an
 empty menu body also has a synthetic unit containing the emitted `SET_STATUS`.
 GRUB's config-file loader skips some comment lines before parsing; this parser
 retains them as empty units.
-Ranges are metadata: normal execution still follows the instructions and does
-not yet use them to propagate `return` between parse units. The runtime
+Ranges are metadata: normal execution follows the instructions, including
+compiler-emitted return checks, without interpreting unit boundaries. The runtime
 validates their coverage and rejects version 3 programs.
 
 `translatable_strings` is a deduplicated array of literal message keys extracted
@@ -206,6 +206,7 @@ slot index. Opcode IDs are fixed for format version 4.
 | 18 | `LOOP_ENTER C` | Push the loop descriptor in `C`, associated with the current frame and program; preserve status. |
 | 19 | `LOOP_LEAVE` | Pop the current loop descriptor; preserve status. |
 | 20 | `LOOP_CONTROL C` | Evaluate a `break` or `continue` control record and transfer control as specified below. |
+| 21 | `JUMP_RETURN A` | Jump to address A if the shared return flag is set; preserve status. |
 
 `MODE` is `explicit` or `positional`. `ITER_INIT` expands the word-list
 constant once for `explicit`, including an empty list. `positional` takes the
@@ -266,10 +267,10 @@ The expanded command name `return` is reserved. In a function frame it
 validates its status and unwinds the function frame and its loop contexts,
 preserving negation and caller continuations; see `RUNTIME.md` for boundaries.
 
-`return` directly in a source or menu frame with a positional scope is
-unsupported: unit metadata is retained but the runtime does not implement
-upstream return-flag propagation. Called functions may return normally.
-See `RUNTIME.md` for the source/menu boundary.
+`return` sets the shared return flag when a positional scope exists.
+`JUMP_RETURN` implements the compiler's command-list and control-flow checks.
+Function completion clears the flag; source and menu completion do not.
+See `RUNTIME.md` for the source/menu boundary and source-status difference.
 
 The interpreter owns PC, status, variables, runtime function bindings, menu
 registrations, transient channels, and an in-memory persistent-state overlay.
@@ -339,6 +340,16 @@ they do not manufacture a success status.
 Other runtime control transfer (for example, `return`) must unwind frames and
 loop state explicitly. Compiler-generated temporary slots are discarded when
 their frame exits.
+
+The compiler emits `JUMP_RETURN` after each executable statement in a list.
+Its target is the list's end, or the current unit's end for top-level and menu
+lists. It also emits checks after `if` conditions, loop conditions and bodies,
+and case-extension bodies. Those targets bypass branches or iteration and
+reach normal cleanup without restoring an obsolete loop status. There is no
+pre-command return check: a later unit executes its first statement even with
+the flag set. Unit-entry function registrations precede these checks.
+Function lists target their terminal `RETURN`; source/menu units continue to
+the next unit. The runtime simply follows the emitted addresses.
 
 ## Validation and acceptance
 

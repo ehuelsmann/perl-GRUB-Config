@@ -118,7 +118,7 @@ sub _program {
         }
     }
     my @layouts = ('', 'c', 'a', 'a', 'a', 'n', '', 'c', '', 'c',
-        'scm', 'sca', 'sc', 'sca', 's', 'c', 's', 's', 'c', '', 'c');
+        'scm', 'sca', 'sc', 'sca', 's', 'c', 's', 's', 'c', '', 'c', 'a');
     my %bounds = (a => scalar $p->{code}->@*, c => scalar $p->{constants}->@*, s => $p->{slots});
     for my $i (0 .. $p->{code}->$#*) {
         my $ins = $p->{code}[$i];
@@ -247,7 +247,7 @@ sub _validate_ranges {
             my ($op, @a) = $code->[$pc]->@*;
             _fail('invalid_ir', "unexpected terminal instruction at $pc")
                 if ($op == 0 || $op == 8) && $pc != $end;
-            my @targets = $op >= 2 && $op <= 4 ? ($a[0])
+            my @targets = ($op >= 2 && $op <= 4) || $op == 21 ? ($a[0])
                 : $op == 11 || $op == 13 ? ($a[2]) : ();
             if ($op == 18) {
                 my $loop = $p->{constants}[$a[0]];
@@ -315,6 +315,7 @@ sub run {
     my $engine = { frames => [], loops => [], steps => 0, status => 0 };
     local $self->{running} = 1;
     local $self->{env}{active} = 1;
+    local $self->{env}{return_pending} = 0;
     $self->_status(0);
     push $engine->{frames}->@*, $self->_frame($program, $program->{entry}, undef, {}, 'main');
     my $outcome = $self->_execute($engine);
@@ -342,6 +343,7 @@ sub boot_menu {
     _fail('unsupported', 'menu selection callback is not configured') if !$self->{select};
     local $self->{running} = 1;
     local $self->{env}{active} = 1;
+    local $self->{env}{return_pending} = 0;
     my $engine = { frames => [], loops => [], steps => 0 };
     my ($menu, @path) = ('root');
     my $selected_key;
@@ -452,6 +454,7 @@ sub _execute {
         if ($op == 0 || $op == 8) {
             pop $engine->{frames}->@*;
             $engine->{loops} = [grep { $_->{frame} != $frame } $engine->{loops}->@*];
+            $rt->{env}{return_pending} = 0 if $frame->{kind} eq 'function';
             $rt->_invert_status if $frame->{invert_return};
         } elsif ($op == 1 || $op == 20) {
             my $rec = $constants->[$a[0]];
@@ -483,7 +486,7 @@ sub _execute {
                 next;
             }
             if ($name eq 'return') {
-                $rt->_return_control($engine, $frame, \@argv, $invert);
+                $rt->_return_control($frame, \@argv, $invert);
                 next;
             }
             my $context = bless { runtime => $rt, frame => $frame }, 'GRUB::Config::Runtime::Context';
@@ -593,6 +596,8 @@ sub _execute {
         } elsif ($op == 19) {
             my $loop = pop $engine->{loops}->@*;
             _fail('invalid_ir', 'loop stack mismatch', $frame) if !$loop || $loop->{frame} != $frame;
+        } elsif ($op == 21) {
+            $frame->{pc} = $a[0] if $rt->{env}{return_pending};
         }
     }
     return 'completed';
@@ -643,7 +648,7 @@ sub _positional_control {
 }
 
 sub _return_control {
-    my ($self, $engine, $frame, $argv, $invert) = @_;
+    my ($self, $frame, $argv, $invert) = @_;
     if (!$frame->{positional} || @$argv > 1) {
         $self->_status(18);
         $self->_invert_status if $invert;
@@ -661,13 +666,9 @@ sub _return_control {
             if $number > 2147483647;
         $status = 0 + $number->bstr;
     }
-    _fail('unsupported', 'return in source or menu scope requires incremental execution', $frame)
-        if $frame->{kind} ne 'function';
     $self->_status($status);
     $self->_invert_status if $invert;
-    pop $engine->{frames}->@*;
-    $engine->{loops} = [grep { $_->{frame} != $frame } $engine->{loops}->@*];
-    $self->_invert_status if $frame->{invert_return};
+    $self->{env}{return_pending} = 1;
 }
 
 sub _control {
@@ -939,6 +940,9 @@ This implementation remains incomplete: some case patterns, positional
 expansion, substitution evaluators, and menu header handling
 are not fully implemented. Unsupported operations raise errors rather than
 guessing.
+Return propagation uses compiler-emitted C<JUMP_RETURN> checks and a locally
+bound execution flag shared with source children. Function completion clears
+the flag; see C<RUNTIME.md> for source status and execution-scope boundaries.
 It must not be used to predict a boot kernel.
 
 =cut
