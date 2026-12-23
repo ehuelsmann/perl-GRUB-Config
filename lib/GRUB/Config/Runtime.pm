@@ -777,17 +777,23 @@ sub _translate {
 
 sub _expand {
     my ($self, $raw, $frame) = @_;
-    my ($quote, $word, $present) = ('', '', 0);
-    my ($pattern, $wildcard) = ('', 0);
+    my $quote = '';
+    my @fields = ({ word => '', pattern => '', present => 0, wildcard => 0 });
+    my $next_field = sub {
+        push @fields, { word => '', pattern => '', present => 0, wildcard => 0 }
+            if $fields[-1]{present};
+    };
     my $append = sub ($text, $literal, $variable = 0) {
-        $word .= $text;
+        my $field = $fields[-1];
+        $field->{word} .= $text;
         my $active = $text;
         $active =~ s/\\[*?]//g if $variable;
-        $wildcard = 1 if !$literal && $active =~ /[*?]/;
+        $field->{wildcard} = 1 if !$literal && $active =~ /[*?]/;
         $text =~ s/\\/\\\\/g;
         if ($literal) { $text =~ s/([*?])/\\$1/g }
         elsif ($variable) { $text =~ s/(\\\\)([*?])/$1\\$2/g }
-        $pattern .= $text;
+        $field->{pattern} .= $text;
+        $field->{present} = 1;
     };
     my %translations = map { $_->{start} => $_ } GRUB::Config::Translation::messages_in_word($raw);
     for (my $i = 0; $i < length($raw); ++$i) {
@@ -795,23 +801,20 @@ sub _expand {
         if (my $segment = $translations{$i}) {
             _fail('expansion', 'unterminated translated string', $frame) if $segment->{unterminated};
             $append->($self->_translate($segment->{message}, $frame), 1);
-            $present = 1;
             $i += $segment->{length} - 1;
             next;
         }
         if ($quote eq "'") {
             if ($c eq "'") { $quote = '' } else { $append->($c, 1) }
-            $present = 1;
             next;
         }
-        if ($c eq "'" && !$quote) { $quote = "'"; $present = 1; next }
-        if ($c eq '"') { $quote = $quote eq '"' ? '' : '"'; $present = 1; next }
+        if ($c eq "'" && !$quote) { $quote = "'"; $append->('', 1); next }
+        if ($c eq '"') { $quote = $quote eq '"' ? '' : '"'; $append->('', 1); next }
         if ($c eq '\\') {
             _fail('expansion', 'trailing escape', $frame) if ++$i >= length($raw);
             my $next = substr($raw, $i, 1);
             $append->('\\', 1) if $quote eq '"' && $next !~ /[\\\$"\n]/;
             $append->($next, 1) if $next ne "\n";
-            $present = 1 if $next ne "\n";
             next;
         }
         if ($c eq '$') {
@@ -821,40 +824,52 @@ sub _expand {
             my ($name, $length);
             if ($tail =~ /^\{([^}]+)\}/) { ($name, $length) = ($1, length($1) + 2) }
             elsif ($tail =~ /^([A-Za-z_][A-Za-z_0-9]*|[0-9]+|[?#*@])/) { ($name, $length) = ($1, length($1)) }
-            else { $append->('$', 1); $present = 1; next }
+            else { $append->('$', 1); next }
             $i += $length;
-            _fail('unsupported', 'positional list expansion is not implemented', $frame) if $name eq '@' || $name eq '*';
             _fail('unsupported', 'the zero positional parameter is not implemented', $frame) if $name eq '0';
             my $params = $frame->{positional} ? $frame->{positional}{params} : [];
-            my $value = $name eq '#' ? ($frame->{positional} ? scalar(@$params) : '')
+            my @values = $name eq '@' ? @$params
+                : $name eq '*' ? ($quote ? join(' ', @$params) : @$params)
+                : $name eq '#' ? ($frame->{positional} ? scalar(@$params) : '')
                 : $name =~ /\A[0-9]+\z/ ? ($params->[$name - 1] // '')
                 : ($self->{env}{variables}{$name} // '');
-            _fail('unsupported', 'unquoted variable splitting is not implemented', $frame)
-                if !$quote && $value =~ /\s/;
-            $append->($value, !!$quote, 1);
-            $present = 1 if $quote || length $value;
+            if ($quote) {
+                @values = ('') if !@values;
+            } else {
+                @values = map { grep { length } split /[ \t\r\n]+/, $_ } @values;
+            }
+            for my $index (0 .. $#values) {
+                $next_field->() if $index;
+                $append->($values[$index], !!$quote, 1);
+            }
             next;
         }
         $append->($c, !!$quote);
-        $present = 1;
     }
     _fail('expansion', 'unterminated quote', $frame) if $quote;
-    return () if !$present;
-    return ($word) if !$wildcard || !$self->{glob_expand};
-    my $context = bless {
-        runtime => $self, phase => 'expand',
-        location => { pc => $frame->{last_pc},
-            ast_path => $frame->{program}{source_map}[$frame->{last_pc}]{ast_path} },
-    }, 'GRUB::Config::Runtime::Context';
-    my @matches;
-    my $ok = eval { @matches = $self->{glob_expand}->($self->{env}, $pattern, $context); 1 };
-    if (!$ok) {
-        my $error = $@;
-        _fail('callback', "glob_expand callback failed: $error", $frame, $error);
+    my @words;
+    for my $field (@fields) {
+        next if !$field->{present};
+        if (!$field->{wildcard} || !$self->{glob_expand}) {
+            push @words, $field->{word};
+            next;
+        }
+        my $context = bless {
+            runtime => $self, phase => 'expand',
+            location => { pc => $frame->{last_pc},
+                ast_path => $frame->{program}{source_map}[$frame->{last_pc}]{ast_path} },
+        }, 'GRUB::Config::Runtime::Context';
+        my @matches;
+        my $ok = eval { @matches = $self->{glob_expand}->($self->{env}, $field->{pattern}, $context); 1 };
+        if (!$ok) {
+            my $error = $@;
+            _fail('callback', "glob_expand callback failed: $error", $frame, $error);
+        }
+        _fail('callback', 'glob_expand must return a list of defined non-reference strings', $frame)
+            if grep { !defined($_) || ref($_) } @matches;
+        push @words, @matches ? (map { "$_" } @matches) : $field->{word};
     }
-    _fail('callback', 'glob_expand must return a list of defined non-reference strings', $frame)
-        if grep { !defined($_) || ref($_) } @matches;
-    return @matches ? (map { "$_" } @matches) : ($word);
+    return @words;
 }
 
 sub _register_menu {
@@ -968,8 +983,8 @@ An optional C<glob_expand> callback receives an escaped, quote-aware pattern
 and returns complete replacement arguments in list context. An empty list or
 an absent callback retains the original expanded word. Source children inherit
 the callback; no host filesystem is accessed by the runtime.
-This implementation remains incomplete: some case patterns, positional
-expansion, substitution evaluators, and menu header handling
+This implementation remains incomplete: some case patterns, the zero positional
+parameter, substitution evaluators, and menu header handling
 are not fully implemented. Unsupported operations raise errors rather than
 guessing.
 Return propagation uses compiler-emitted C<JUMP_RETURN> checks and a locally

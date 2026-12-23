@@ -36,13 +36,12 @@ GRUB 2.12-compatible boot predictor. It has not been validated against Debian
 * Selector replacement input is supported. Script replacement input requires an
   explicit `compile_input => sub ($source) { ... }` callback returning a
   complete GRUB-IR program. It is not enabled by default.
-* Word handling is incomplete. Positional-list expansions (`$@` and `$*`),
-  the zero positional parameter, unquoted values containing whitespace, and
+* Word handling is incomplete. The zero positional parameter and
   arithmetic and command substitutions fail explicitly. The current quote and
   variable rules are not verified against the target GRUB. Case patterns
   support literals, `*`, and `?`; character classes and variable expansions
-  in patterns fail explicitly. Menu bodies support `$#` and numbered
-  positional parameters, but not `$@` or `$*`.
+  in patterns fail explicitly. Menu bodies support `$#`, numbered parameters,
+  and positional-list expansion.
 * Wildcard expansion (original item 7) is implemented through the optional
   `glob_expand` callback. Quoting protection, argument replacement, and literal
   no-match fallback are runtime responsibilities; the host supplies GRUB-compatible
@@ -237,9 +236,22 @@ validated boundaries where available, not pre-expanded values.
 
 Support literal text, single/double quotes, escaped characters and line
 continuations, `$name`/`${name}`, positional parameters, and special variables.
-Preserve quoted empty arguments and the differing behavior of `"$@"` and
-`"$*"`. Do not adopt POSIX shell field-splitting or globbing assumptions without
-checking the target GRUB semantics.
+Unquoted ordinary and numbered variables split on GRUB whitespace: space, tab,
+carriage return and newline. Leading, trailing, and repeated delimiters produce
+no empty fields. GRUB does not use `IFS`; vertical tab, form feed, and Unicode
+whitespace do not split. Quoted values remain one field, including when empty.
+
+Unquoted `$@` and `$*` split each positional parameter using those same rules.
+`"$@"` preserves each parameter as a separate field, including empty parameters;
+`"$*"` joins parameters with literal spaces into one field. With no parameters
+or no positional scope, each quoted form produces one empty field, and each
+unquoted form produces none. These rules also apply to braced forms. Adjacent
+word segments append to the first and last produced fields respectively; repeated
+expansions concatenate at their shared boundary rather than forming a Cartesian
+product. Each field is independently wildcard-expanded afterwards. Functions and
+menus read their current positional scope, including mutations by `shift` and
+`setparams`; sourced children share it. Implicit positional `for` iteration
+instead snapshots the parameters without splitting them.
 
 Device-qualified paths such as `(hd0,gpt1)/vmlinuz` remain strings. Device lookup
 is a command/integration concern, not word evaluation.
@@ -286,8 +298,8 @@ active wildcards, but a backslash before `*` or `?` in an unquoted variable
 protects that wildcard while retaining the literal backslash, as in GRUB.
 The callback must honor this protection, including words
 mixing literal and active wildcards. Fully protected words do not invoke it.
-Whitespace-producing unquoted variables and `$@`/`$*` remain unsupported
-(item 8); wildcard support does not add field splitting.
+Field splitting precedes wildcard matching; quoted positional values and
+translated segments retain their wildcard protection.
 
 Return zero or more **complete replacement arguments**, each a defined
 non-reference string. They are inserted in callback order without splitting,

@@ -134,6 +134,11 @@ Opaque arithmetic parts remain expressions for that evaluator; lack of an
 arithmetic evaluator is an explicit runtime error. Device-qualified paths such
 as `(hd0,gpt1)/vmlinuz` remain raw word text.
 
+Field splitting and positional-list expansion are runtime word semantics and
+require no additional opcode or IR metadata. The runtime builds fields before
+wildcard expansion, preserving quote protection and empty quoted arguments.
+See `RUNTIME.md` for GRUB whitespace, `$@`/`$*`, and scope rules.
+
 Version 2 added the `command_substitution` word-part type. Version 3 added
 runtime loop tracking and loop-control instructions, retaining earlier opcode
 IDs. Version 4 requires parse-unit metadata and unit-entry function registration.
