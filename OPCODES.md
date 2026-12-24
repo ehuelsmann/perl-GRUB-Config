@@ -19,6 +19,12 @@ operator characters remain word content. The parser is unchanged and can
 still represent these constructs; its acceptance is not evidence that GRUB
 accepts them.
 
+The parser also recognizes `$(...)` as an opaque command-substitution word
+part, but upstream GRUB 2.12's lexer does not recognize command substitution.
+This is a parser extension, not a missing GRUB runtime feature. The runtime
+rejects it explicitly; no command-substitution evaluator is required for
+upstream GRUB 2.12 conformance.
+
 The runtime rejects programs containing opcode 15 or redirection operands
 during validation, even in unreachable code, before dispatching commands.
 The numerical opcode remains reserved. Version 3 programs are no longer
@@ -93,9 +99,10 @@ guaranteed to match source order. Keys may be empty. The compiler extracts each
 unquoted `$"..."` segment, not similar text in single or ordinary double quotes
 or an escaped dollar sign. Within a segment `\"` becomes `"`, backslash-newline
 is removed, and pairs of backslashes remain pairs in the key; other backslashes
-are retained. Substitution bodies are opaque and are not scanned: executing
-command and arithmetic substitutions is currently unsupported. Compilation
-does not load `source` files; compile them separately to obtain their keys.
+are retained. Substitution bodies are opaque and are not scanned. Arithmetic
+substitution is currently unsupported. `$(...)` is accepted by this parser as
+an extension but is not part of upstream GRUB 2.12 syntax. Compilation does
+not load `source` files; compile them separately to obtain their keys.
 
 The array is advisory metadata, not a translation catalog or a runtime
 dependency; the runtime expands words from their preserved raw spelling.
@@ -128,8 +135,8 @@ evaluator is responsible for GRUB quoting, variable expansion, and any other
 supported word semantics. Word `parts` may contain `text`,
 `arithmetic_expression`, and `command_substitution` nodes. A command substitution
 has `source` containing the text inside `$(...)`; nested syntax remains opaque
-and is never executed by the compiler. An interpreter must parse, compile and
-evaluate it in an appropriately isolated runtime, or report it unsupported.
+and is never executed by the compiler. This parser-only extension is not
+accepted by upstream GRUB 2.12, so the interpreter reports it unsupported.
 Opaque arithmetic parts remain expressions for that evaluator; lack of an
 arithmetic evaluator is an explicit runtime error. Device-qualified paths such
 as `(hd0,gpt1)/vmlinuz` remain raw word text.
