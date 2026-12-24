@@ -36,6 +36,11 @@ The host application supplies command behavior, source-file loading,
 wildcard matching, persistent GRUB state, and menu-selection policy through
 explicit callbacks. See [`RUNTIME.md`](RUNTIME.md) for callback contracts.
 
+For a convenience interface, `use GRUB::Config` and call
+`GRUB::Config->parse($text)`, `GRUB::Config->compile($ast)`, and
+`GRUB::Config->run($program, \%options)`. The options are passed as named
+arguments to a fresh runtime for each call to `run`.
+
 ## DESCRIPTION
 
 The library has three main stages:
@@ -57,6 +62,7 @@ itself to predict which kernel will boot.
 
 | Path | Responsibility |
 |---|---|
+| `lib/GRUB/Config.pm` | Convenience interface to parsing, compilation, and runtime execution. |
 | `lib/GRUB/Config/Parser.pm` | Lexer and parser. Produces plain-data AST nodes and preserves raw command words and block source. It does not evaluate variables or load `source` files. |
 | `lib/GRUB/Config/Compiler.pm` | Validates AST structure and emits GRUB-IR version 5, deferred bodies, source maps, translation keys, and parse-unit metadata. It performs no runtime I/O. |
 | `lib/GRUB/Config/Runtime.pm` | Validates and executes IR; manages variables, positional scopes, functions, menus, loop/return control, wildcard callback integration, source children, and explicit command-block scheduling. |
