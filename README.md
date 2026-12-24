@@ -103,15 +103,15 @@ POD for details.
 
 ## LIMITATIONS
 
-The interpreter models only a subset of upstream GRUB behavior; some GRUB
-commands and menu options are not implemented. Menu headers support `--id`,
-repeatable `--class`, positional arguments, and `--`. The runtime rejects
-`--users`, `--hotkey`, `--source`, and `--unrestricted`; it also rejects
-`--help`, `--usage`, and the `-h`/`-u` flags rather than implementing their
-GRUB behavior. Debian-specific patches and actual firmware/device behavior
-have not been verified. Successful
-interpretation of a configuration does not prove that GRUB will select or boot
-the same entry.
+The interpreter models only a subset of upstream GRUB behavior. Menu headers
+support `--id`, repeatable `--class`, `--users`, `--hotkey`, `--source`,
+`--unrestricted`, positional arguments, and `--`. Access-control and hotkey
+metadata are exposed to the host's menu-selection callback; the runtime does
+not authenticate users or implement keyboard interaction. `--source` is
+compiled as the menu body's inline GRUB script, not loaded as a file.
+Debian-specific patches and actual firmware/device behavior have not been
+verified. Successful interpretation of a configuration does not prove that
+GRUB will select or boot the same entry.
 
 Treat configuration files as input data, but do not assume the runtime is a
 security sandbox for untrusted IR or host callbacks. The host remains

@@ -184,6 +184,64 @@ is(\@offers, [[1, 'Advanced', []], [1, 'Debian', ['menu-1']]],
 is($menu_runtime->run(compile_text("record later\n"))->{selected_key}, undef,
     'a later configuration run does not report a previous selection');
 
+my (@source_body_calls, $source_menu_item);
+my $source_menu_runtime = GRUB::Config::Runtime->new(
+    dispatch_command => sub ($env, $request, $context) {
+        push @source_body_calls, [$request->{name}, $request->{argv}];
+        return { status => 0 };
+    },
+    select_menu => sub ($items, $selected, $context) {
+        $source_menu_item = $items->[0];
+        return { type => 'item', key => $items->[0]{key} };
+    },
+);
+$source_menu_runtime->run(compile_text(
+    q{menuentry --users=admin,operator --unrestricted --hotkey=a --source 'record "$1" "$#"' From source arg} . "\n"
+));
+is(\@source_body_calls, [], '--source menu bodies remain deferred until selected');
+$source_menu_runtime->boot_menu;
+is(\@source_body_calls, [['record', ['From', '3']]],
+    '--source body executes with the menu positional parameters');
+is($source_menu_item->{options}{users}, 'admin,operator', 'preserves --users metadata');
+is($source_menu_item->{options}{unrestricted}, 1, 'preserves --unrestricted metadata');
+is($source_menu_item->{options}{hotkey}, 'a', 'preserves --hotkey metadata');
+
+my (@submenu_source_calls, @submenu_offers);
+my $submenu_source_runtime = GRUB::Config::Runtime->new(
+    variables => { default => 'Advanced>Inner' },
+    dispatch_command => sub ($env, $request, $context) {
+        push @submenu_source_calls, [$request->{name}, $request->{argv}];
+        return { status => 0 };
+    },
+    select_menu => sub ($items, $selected, $context) {
+        push @submenu_offers, [map { $_->{title} } @$items];
+        return { type => 'item', key => $selected->{key} };
+    },
+);
+$submenu_source_runtime->run(compile_text(
+    q{submenu --source 'menuentry Inner { record "$1"; }' Advanced outer} . "\n"
+));
+$submenu_source_runtime->boot_menu;
+is(\@submenu_offers, [['Advanced'], ['Inner']],
+    '--source compiles submenu content as a deferred nested menu');
+is(\@submenu_source_calls, [['record', ['Inner']]],
+    'submenu source bodies retain menu positional arguments');
+
+like('' . dies {
+    my $runtime = GRUB::Config::Runtime->new(
+        dispatch_command => sub { return { status => 0 } },
+    );
+    $runtime->run(compile_text(q{menuentry --source 'record bad' title { record bad; }} . "\n"));
+}, qr/menu source and block body are mutually exclusive/,
+    'rejects --source together with a brace-delimited body');
+like('' . dies {
+    my $runtime = GRUB::Config::Runtime->new(
+        dispatch_command => sub { return { status => 0 } },
+    );
+    $runtime->run(compile_text("menuentry title\n"));
+}, qr/menu entry requires a block or --source body/,
+    'rejects a menu declaration without either supported body form');
+
 my @menu_params;
 my $param_menu = GRUB::Config::Runtime->new(
     variables => { default => 'advanced>debian', version => 'old' },

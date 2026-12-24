@@ -191,8 +191,11 @@ here-document redirections are rejected rather than discarded.
 
 A function registration record contains a raw function name and a body address.
 A menu registration record contains its kind (`menuentry` or `submenu`), header
-word records, and a body address. Headers are evaluated at registration time,
-not compile time; bodies are deferred.
+word records, and, for a brace-delimited body, a body address. Headers are
+evaluated at registration time, not compile time; bodies are deferred. A record
+without an address is valid only when its evaluated header supplies `--source`;
+the runtime parses and compiles that option's string as inline body source.
+Providing both `--source` and a brace-delimited body is an error.
 
 Neither function nor menu declarations are installed in static global tables.
 For each top-level or menu-body unit, the compiler emits its direct function

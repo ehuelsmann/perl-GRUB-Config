@@ -762,14 +762,14 @@ sub _parse_command {
     }
 
     my $name = $words[0];
-    if (($name eq 'menuentry' || $name eq 'submenu') && $self->_is('LBRACE')) {
+    if ($name eq 'menuentry' || $name eq 'submenu') {
         die "Menu-header redirections are not supported\n" if @redirections;
-        my $body = $self->_parse_block;
+        my $body = $self->_is('LBRACE') ? $self->_parse_block : undef;
         return {
             type   => $name,
             header => \@words,
             word_nodes => \@word_nodes,
-            body   => $body->{body},
+            body   => $body ? $body->{body} : undef,
         };
     }
 

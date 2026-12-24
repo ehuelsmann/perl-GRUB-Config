@@ -5,6 +5,8 @@ use Storable qw(dclone);
 use Scalar::Util qw(blessed refaddr);
 use Math::BigInt;
 use Hash::Util::FieldHash qw(fieldhash);
+use GRUB::Config::Parser;
+use GRUB::Config::Compiler;
 use GRUB::Config::Translation;
 
 our $VERSION = '0.01';
@@ -174,15 +176,18 @@ sub _program {
             }
         } elsif ($op == 7 || $op == 9) {
             _fail('invalid_ir', "invalid registration at $i")
-                if ref($record) ne 'HASH' || !_number($record->{address}, $bounds{a});
+                if ref($record) ne 'HASH';
             if ($op == 7) {
-                _fail('invalid_ir', "invalid function at $i") if !defined($record->{name}) || ref($record->{name});
+                _fail('invalid_ir', "invalid function at $i")
+                    if !defined($record->{name}) || ref($record->{name})
+                        || !_number($record->{address}, $bounds{a});
             } else {
                 _fail('invalid_ir', "invalid menu at $i")
                     if ($record->{kind} // '') !~ /\A(?:menuentry|submenu)\z/ || ref($record->{header}) ne 'ARRAY';
                 _word_record($_) for $record->{header}->@*;
                 _fail('invalid_ir', "invalid menu header at $i")
-                    if $record->{header}->@* < 2 || $record->{header}[0]{raw} ne $record->{kind};
+                    if $record->{header}->@* < 2 || $record->{header}[0]{raw} ne $record->{kind}
+                        || (exists($record->{address}) && !_number($record->{address}, $bounds{a}));
             }
         } elsif ($op == 10 || $op == 13) {
             _fail('invalid_ir', "invalid word list at $i") if ref($record) ne 'ARRAY';
@@ -217,6 +222,7 @@ sub _validate_ranges {
     for my $ins (@$code) {
         my ($op, $index) = @$ins;
         if ($op == 7 || $op == 9) {
+            next if $op == 9 && !exists $p->{constants}[$index]{address};
             $entries{$p->{constants}[$index]{address}} = 1;
             $menus{$p->{constants}[$index]{address}} = 1 if $op == 9;
         }
@@ -975,6 +981,9 @@ sub _register_menu {
     shift @words;
     my $id;
     my (@classes, @params);
+    my ($users, $hotkey, $source);
+    my $unrestricted = 0;
+    my $has_source = 0;
     my $end_options = 0;
     while (@words) {
         my $word = shift @words;
@@ -994,23 +1003,57 @@ sub _register_menu {
             push @classes, shift @words;
         }
         elsif ($word =~ /\A--class=(.*)\z/) { push @classes, $1 }
-        elsif ($word =~ /\A--(?:users|hotkey|source|unrestricted|help|usage)(?:=|\z)/
-            || $word =~ /\A-[hu]+\z/) {
-            _fail('unsupported', "unsupported menu header: $word", $frame);
+        elsif ($word eq '--users' || $word eq '--hotkey' || $word eq '--source') {
+            _fail('menu', "missing value for $word", $frame) if !@words || $words[0] =~ /\A--/;
+            my $value = shift @words;
+            if ($word eq '--users') { $users = $value }
+            elsif ($word eq '--hotkey') { $hotkey = $value }
+            else { $source = $value; $has_source = 1 }
+        }
+        elsif ($word =~ /\A--users=(.*)\z/) { $users = $1 }
+        elsif ($word =~ /\A--hotkey=(.*)\z/) { $hotkey = $1 }
+        elsif ($word =~ /\A--source=(.*)\z/) { $source = $1; $has_source = 1 }
+        elsif ($word eq '--unrestricted') { $unrestricted = 1 }
+        elsif ($word eq '--help' || $word eq '--usage' || $word =~ /\A-[hu]+\z/) {
+            _fail('menu', "menu usage requested by $word", $frame);
         }
         else { push @params, $word }
     }
     _fail('menu', 'missing menu title', $frame) if !@params;
+    _fail('menu', 'menu source and block body are mutually exclusive', $frame)
+        if $has_source && exists $record->{address};
+    _fail('menu', 'menu entry requires a block or --source body', $frame)
+        if !$has_source && !exists $record->{address};
+    my ($program, $address) = ($frame->{program}, $record->{address});
+    if ($has_source) {
+        my $compiled = eval {
+            $program = GRUB::Config::Compiler->compile(
+                GRUB::Config::Parser->parse($source)
+            );
+            $program = _program($program);
+            1;
+        };
+        if (!$compiled) {
+            my $error = $@;
+            _fail('menu', "invalid --source body: $error", $frame, $error);
+        }
+        $address = $program->{entry};
+    }
     my $title = $params[0];
     my $key = 'menu-' . ++$self->{env}{next_key};
     my $menu = $self->{env}{menus}{$frame->{menu}};
     my $public = { key => $key, kind => $record->{kind}, title => $title, grub_id => $id,
         index => scalar(@$menu), parent => $frame->{menu} eq 'root' ? undef : $frame->{menu},
-        options => { class => \@classes },
+        options => {
+            class => \@classes,
+            (defined($users) ? (users => $users) : ()),
+            (defined($hotkey) ? (hotkey => $hotkey) : ()),
+            ($unrestricted ? (unrestricted => 1) : ()),
+        },
         location => { pc => $frame->{last_pc}, ast_path => $frame->{program}{source_map}[$frame->{last_pc}]{ast_path} } };
     push @$menu, $public;
     $self->{env}{bindings}{$key} = {
-        program => $frame->{program}, address => $record->{address}, params => \@params,
+        program => $program, address => $address, params => \@params,
     };
 }
 
@@ -1084,9 +1127,10 @@ the callback; no host filesystem is accessed by the runtime.
 Command block arguments expose an opaque capability to the handler, which may
 schedule its body with an C<execute_block> action and a continuation.
 This implementation remains incomplete: some case patterns, the zero positional
-parameter, substitution evaluators, and menu header handling
-are not fully implemented. Unsupported operations raise errors rather than
-guessing.
+parameter, substitution evaluators, and other GRUB menu options are not fully
+implemented. Access-control and hotkey options are passed to the selection
+callback as metadata, not enforced by this runtime. Unsupported operations raise
+errors rather than guessing.
 Return propagation uses compiler-emitted C<JUMP_RETURN> checks and a locally
 bound execution flag shared with source children. Function completion clears
 the flag; see C<RUNTIME.md> for source status and execution-scope boundaries.

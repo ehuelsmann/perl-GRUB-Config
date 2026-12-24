@@ -364,7 +364,7 @@ sub _statement {
     } elsif ($type eq 'case') {
         $self->_case($node, $path);
     } elsif ($type eq 'function' || $type eq 'menuentry' || $type eq 'submenu') {
-        $self->_node($node->{body}, 'list', "$path.body");
+        $self->_node($node->{body}, 'list', "$path.body") if $type eq 'function' || defined $node->{body};
         my $record;
         if ($type eq 'function') {
             $record = { name => $self->_string($node->{name}, "$path.name") };
@@ -381,7 +381,9 @@ sub _statement {
             $record = { kind => $type, header => \@compiled };
         }
         my $index = $self->_constant($record);
-        $self->_defer($self->{program}{constants}[$index], 'address', $node->{body}, "$path.body", $type ne 'function');
+        $self->_defer($self->{program}{constants}[$index], 'address', $node->{body}, "$path.body",
+            $type ne 'function')
+            if $type eq 'function' || defined $node->{body};
         $self->_emit($type eq 'function' ? 'REGISTER_FUNCTION' : 'REGISTER_MENU', $path, $index);
     } else {
         $self->_error($path, "unsupported statement type '$type'");

@@ -43,9 +43,12 @@ GRUB 2.12-compatible boot predictor. It has not been validated against Debian
   `boot_menu` resolves unique indexes, IDs, and titles, including `>`-separated
   submenu paths. Missing or ambiguous candidates are offered as unresolved;
   no GRUB fallback policy is assumed. Menu headers support titles, positional
-  arguments, `--id`, and `--class`; other recognized menu options remain
-  unsupported. Menu bodies receive the expanded non-option arguments, including
-  the title, as positional parameters. Sourced children inherit them.
+  arguments, `--id`, `--class`, `--users`, `--unrestricted`, `--hotkey`, and
+  `--source`. `--users`, `--unrestricted`, and `--hotkey` are exposed as
+  metadata to the host selection callback and are not enforced by the runtime.
+  `--source` compiles inline body source and is distinct from `source FILE`.
+  Menu bodies receive the expanded non-option arguments, including the title,
+  as positional parameters. Sourced children inherit them.
   General command block arguments can be retained or scheduled by handlers with
   explicit continuations; ordinary functions receive the block's source string.
 * Selector replacement input is supported. Script replacement input requires an
@@ -609,15 +612,26 @@ header options, and appends an item to the active menu context. It records:
     grub_id   => 'debian',       # undef if absent
     index     => 0,              # index within this menu context
     parent    => undef,          # parent submenu runtime key
-    options   => {...},
+    options   => {
+        class => [...],
+        users => 'admin,operator', # only when --users is present
+        hotkey => 'a',             # only when --hotkey is present
+        unrestricted => 1,         # only when --unrestricted is present
+    },
     location  => LOCATION,
     # owning program/body address are private execution bindings
 }
 ```
 
 Stable runtime keys distinguish duplicate titles and GRUB IDs. Registration
-order determines indexes. Unknown header options affecting behavior are errors,
-not ignored. Selecting a submenu enters its deferred body in a child menu
+order determines indexes. `--source STRING` supplies an inline GRUB script for
+the deferred body and is mutually exclusive with a brace-delimited body.
+It is not the `source FILE` command and does not invoke `source_command`.
+`--users`, `--unrestricted`, and `--hotkey` are retained as metadata for the
+host selection callback. They do not enforce authentication or implement
+keyboard interaction; a host that needs those behaviors must apply them in its
+callback. Unknown header options affecting behavior are errors, not ignored.
+Selecting a submenu enters its deferred body in a child menu
 context; only then are its items registered. Retain the context for navigating
 back without executing its body twice. The runtime captures expanded non-option
 header words, including the title, for each entry's positional parameters at
